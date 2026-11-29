@@ -97,9 +97,10 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 	sentSnapshot := false
 	var listErr error
 	for limit > 0 {
-		var hasEntries bool
+		// entries this page handed over, the hidden ones included
+		var seen int
 		lastFileName, listErr = fs.filer.StreamListDirectoryEntries(stream.Context(), util.FullPath(req.Directory), lastFileName, includeLastFile, int64(paginationLimit), req.Prefix, "", "", func(entry *filer.Entry) (bool, error) {
-			hasEntries = true
+			seen++
 			pbEntry := entry.ToProtoEntry()
 			if req.OmitChunks {
 				// Stamp the size before dropping the only other thing carrying
@@ -137,7 +138,8 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 		if err != nil {
 			return err
 		}
-		if !hasEntries {
+		// a store hands over a full page while the directory has names left
+		if seen < paginationLimit {
 			break
 		}
 
