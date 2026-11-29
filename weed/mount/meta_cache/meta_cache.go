@@ -1311,6 +1311,7 @@ func (mc *MetaCache) completeDirectoryBuildNow(ctx context.Context, dirPath util
 	if state == nil {
 		return nil
 	}
+	glog.Warningf("dbg-readback build-complete dir=%s snapshot=%d buffered=%d", dirPath, snapshotTsNs, len(state.bufferedEvents))
 
 	// The listing covered every child at its snapshot, so one directory floor
 	// versions them all — a child only needs its own record once a later event
@@ -1342,6 +1343,19 @@ func (mc *MetaCache) completeDirectoryBuildNow(ctx context.Context, dirPath util
 		// ALL buffered events to avoid dropping mutations due to
 		// client/server clock skew.
 		if snapshotTsNs != 0 && event.TsNs != 0 && event.TsNs <= snapshotTsNs {
+			if n := event.GetEventNotification().GetNewEntry(); n != nil {
+				p := util.NewFullPath(event.GetEventNotification().GetNewParentPath(), n.Name)
+				if p == "" || event.GetEventNotification().GetNewParentPath() == "" {
+					p = util.NewFullPath(event.Directory, n.Name)
+				}
+				cached, _ := mc.localStore.FindEntry(ctx, p)
+				var cachedSize uint64
+				cachedChunks := -1
+				if cached != nil {
+					cachedSize, cachedChunks = cached.Size(), len(cached.GetChunks())
+				}
+				glog.Warningf("dbg-readback replay-skip dir=%s path=%s event_ts=%d snapshot=%d (snapshot-event %dus) event_size=%d event_chunks=%d cached_size=%d cached_chunks=%d", dirPath, p, event.TsNs, snapshotTsNs, (snapshotTsNs-event.TsNs)/1000, filer.FileSize(n), len(n.GetChunks()), cachedSize, cachedChunks)
+			}
 			continue
 		}
 		if err := mc.applyMetadataResponseDirect(ctx, event, MetadataResponseApplyOptions{}, true); err != nil {

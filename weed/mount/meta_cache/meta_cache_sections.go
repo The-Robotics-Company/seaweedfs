@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -451,6 +452,9 @@ func (mc *MetaCache) applySectionRefreshNow(ctx context.Context, dirPath util.Fu
 			}
 		}
 		// no per-entry version: the section floor set below covers the range
+		if existing, findErr := mc.localStore.FindEntry(ctx, entry.FullPath); findErr == nil && existing != nil && existing.Size() != entry.Size() {
+			glog.Warningf("dbg-readback section-overwrite path=%s snapshot=%d cached_size=%d listed_size=%d unversioned=%v", entry.FullPath, snapshotTsNs, existing.Size(), entry.Size(), unversioned)
+		}
 		if err := mc.localStore.InsertEntry(ctx, entry); err != nil {
 			return err
 		}
@@ -484,6 +488,7 @@ func (mc *MetaCache) applySectionRefreshNow(ctx context.Context, dirPath util.Fu
 			if mc.entryVersionBlocksLocked(ctx, entry.FullPath, snapshotTsNs, true) {
 				continue
 			}
+			glog.Warningf("dbg-readback section-vanish path=%s snapshot=%d cached_size=%d", entry.FullPath, snapshotTsNs, entry.Size())
 			if err := mc.localStore.DeleteEntry(ctx, entry.FullPath); err != nil {
 				return err
 			}
