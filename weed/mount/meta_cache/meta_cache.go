@@ -448,7 +448,7 @@ func (mc *MetaCache) FindEntry(ctx context.Context, fp util.FullPath) (entry *fi
 	if unversioned {
 		return entry, 0, nil
 	}
-	return entry, mc.entryVersionFloorLocked(fp, recordTsNs), nil
+	return entry, mc.entryVersionFloorLocked(fp, max(recordTsNs, entry.CommitTsNs)), nil
 }
 
 // entryVersionKeyPrefix namespaces per-entry version records apart from entry
