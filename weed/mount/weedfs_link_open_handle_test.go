@@ -617,7 +617,7 @@ func TestCloseDuringFailedUnlinkPublishes(t *testing.T) {
 		wfs.ReleaseHandle(fh.fh)
 		closed <- code
 	}()
-	time.Sleep(50 * time.Millisecond)
+	waitAttributeReadFrame(t, "doFlush", "AcquireLock")
 	close(fake.deleteRelease)
 	if code := <-unlinked; code == fuse.OK {
 		t.Fatal("an unlink the filer refused returned OK")
@@ -626,4 +626,42 @@ func TestCloseDuringFailedUnlinkPublishes(t *testing.T) {
 		t.Fatalf("close during the failed unlink: %v", code)
 	}
 	wantStored(t, fake, "tmp", 2, 0)
+}
+
+// A close queued before an unlink drains while the delete is in flight: it
+// reads the unlink mark under the handle lock (go test -race), and once the
+// delete went through it leaves the name gone.
+func TestQueuedCloseDuringUnlinkStaysUnlinked(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	wfs.inodeToPath.MarkChildrenCached("/")
+	if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fh.GetEntry().GetEntry()), 0); err != nil {
+		t.Fatalf("cache the local entry: %v", err)
+	}
+	fake.deleteEntered, fake.deleteRelease = make(chan struct{}), make(chan struct{})
+	fh.UpdateEntry(func(e *filer_pb.Entry) {
+		e.Chunks = append(e.Chunks, linkHandleChunk(2, 100))
+		e.Attributes.FileSize = 200
+	})
+	fh.dirtyMetadata = true
+	fh.asyncFlushPending = true
+	wfs.pendingAsyncFlush = map[uint64]chan struct{}{}
+	wfs.asyncFlushCh = make(chan *asyncFlushItem, 1)
+	wfs.ReleaseHandle(fh.fh)
+	item := <-wfs.asyncFlushCh
+	unlinked := make(chan fuse.Status, 1)
+	go func() {
+		header := &fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}
+		unlinked <- wfs.Unlink(make(chan struct{}), header, "tmp")
+	}()
+	<-fake.deleteEntered
+	go wfs.processAsyncFlushItem(item)
+	waitAttributeReadFrame(t, "processAsyncFlushItem", "AcquireLock")
+	close(fake.deleteRelease)
+	if code := <-unlinked; code != fuse.OK {
+		t.Fatalf("unlink: %v", code)
+	}
+	wfs.waitForPendingAsyncFlush(context.Background(), inode)
+	if fake.stored("tmp") != nil {
+		t.Fatal("the queued close recreated the unlinked file")
+	}
 }

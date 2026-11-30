@@ -280,13 +280,6 @@ func (wfs *WFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name strin
 		}
 	}
 
-	// Before deleting from the filer, mark any draining async-flush handle
-	// as deleted and wait for it to complete.  Without this, the async flush
-	// can race with the filer delete and recreate the just-unlinked entry
-	// (the worker checks isDeleted, but it may have already passed that check
-	// before Unlink sets the flag).  By waiting here, any in-flight flush
-	// finishes first; even if it recreated the entry, the filer delete below
-	// will remove it again.
 	isHardLink := entry != nil && entry.Attributes != nil && len(entry.HardLinkId) > 0 && entry.HardLinkCounter > 1
 	var markedInode, deleteEpoch uint64
 	if inode, found := wfs.inodeToPath.GetInode(entryFullPath); found {
@@ -521,6 +514,14 @@ func (wfs *WFS) markHandleDeleted(inode uint64) uint64 {
 	epoch := fh.deleteEpoch
 	wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 	return epoch
+}
+
+// handleDeleted reads the unlink mark under the handle's lock, which Unlink
+// sets it under while the delete is in flight.
+func (wfs *WFS) handleDeleted(fh *FileHandle) bool {
+	lock := wfs.fhLockTable.AcquireLock("handleDeleted", fh.fh, util.SharedLock)
+	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+	return fh.isDeleted
 }
 
 // lockHandleForDelete holds the flush lock of the inode's open handle over a
