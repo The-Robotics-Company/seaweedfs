@@ -4,7 +4,9 @@ import (
 	"context"
 	"net"
 	"path/filepath"
+	"runtime"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -2384,4 +2386,21 @@ func TestPeerInlineContentWaitsForBufferedWrite(t *testing.T) {
 	if base := fh.baseEntry.Load(); len(base.GetContent()) != 0 {
 		t.Fatalf("base %v moved to the peer's entry", base)
 	}
+}
+
+func waitForHandleLockWaiter(t *testing.T, caller string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		buf := make([]byte, 1<<20)
+		n := runtime.Stack(buf, true)
+		for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
+			header, _, _ := strings.Cut(stack, "\n")
+			if strings.Contains(header, "[sync.Cond.Wait") && strings.Contains(stack, "."+caller+"(") {
+				return
+			}
+		}
+		runtime.Gosched()
+	}
+	t.Fatalf("%s never waited for the handle lock", caller)
 }
