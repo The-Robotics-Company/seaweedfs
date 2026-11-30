@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"sort"
 	"time"
 
@@ -54,7 +55,7 @@ func (c *commandVolumeTierUpload) Name() string {
 func (c *commandVolumeTierUpload) Help() string {
 	return `upload the dat file of a volume to a remote tier
 
-	volume.tier.upload [-collection=""] [-fullPercent=95] [-quietFor=1h]
+	volume.tier.upload [-collection=""] [-dataCenter=<dc>] [-fullPercent=95] [-quietFor=1h] -dest=<storage_backend>
 	volume.tier.upload [-collection=""] -volumeId=<volume_id> -dest=<storage_backend> [-keepLocalDatFile] [-concurrency=<n>]
 
 	e.g.:
@@ -93,6 +94,7 @@ func (c *commandVolumeTierUpload) Do(args []string, commandEnv *CommandEnv, writ
 	tierCommand := flag.NewFlagSet(c.Name(), flag.ContinueOnError)
 	volumeId := tierCommand.Int("volumeId", 0, "the volume id")
 	collection := tierCommand.String("collection", "", "comma-separated collection names, wildcards, or regex patterns; empty matches the collection with no name")
+	dataCenter := tierCommand.String("dataCenter", "", "only volumes in this data center, e.g. to send each data center's volumes to its own backend")
 	fullPercentage := tierCommand.Float64("fullPercent", 95, "the volume reaches the percentage of max volume size")
 	quietPeriod := tierCommand.Duration("quietFor", 24*time.Hour, "select volumes without no writes for this period")
 	dest := tierCommand.String("dest", "", "the target tier name")
@@ -124,9 +126,11 @@ func (c *commandVolumeTierUpload) Do(args []string, commandEnv *CommandEnv, writ
 		return doVolumeTierUpload(commandEnv, writer, *collection, vid, *dest, *keepLocalDatFile, *concurrency)
 	}
 
-	// apply to all volumes in the collection
-	// reusing collectVolumeIdsForEcEncode for now
-	volumeIds, _, err := collectVolumeIdsForEcEncode(commandEnv, *collection, tierUploadDiskType(*disk), *fullPercentage, *quietPeriod, false)
+	topologyInfo, volumeSizeLimitMb, err := collectTopologyInfo(commandEnv, 0)
+	if err != nil {
+		return err
+	}
+	volumeIds, err := collectVolumeIdsForTierUpload(topologyInfo, volumeSizeLimitMb, tierUploadDiskType(*disk), *dataCenter, *collection, *fullPercentage, *quietPeriod)
 	if err != nil {
 		return err
 	}
@@ -141,6 +145,36 @@ func (c *commandVolumeTierUpload) Do(args []string, commandEnv *CommandEnv, writ
 	}
 
 	return errors.Join(errs...)
+}
+
+// collectVolumeIdsForTierUpload selects volumes as volume.tier.move does, leaving out those already in a remote tier; a nil diskType matches any disk. Unlike erasure coding, tiering needs no free volume slot, so a full disk does not keep its volumes local.
+func collectVolumeIdsForTierUpload(topologyInfo *master_pb.TopologyInfo, volumeSizeLimitMb uint64, diskType *types.DiskType, dataCenter string, collectionPattern string, fullPercentage float64, quietPeriod time.Duration) ([]needle.VolumeId, error) {
+	diskTypes := make(map[types.DiskType]bool)
+	remote := make(map[needle.VolumeId]bool)
+	eachDataNode(topologyInfo, func(_ DataCenterId, _ RackId, dn *master_pb.DataNodeInfo) {
+		for _, diskInfo := range dn.DiskInfos {
+			for _, v := range diskInfo.VolumeInfos {
+				diskTypes[types.ToDiskType(v.DiskType)] = true
+				if v.RemoteStorageName != "" {
+					remote[needle.VolumeId(v.Id)] = true
+				}
+			}
+		}
+	})
+	if diskType != nil {
+		diskTypes = map[types.DiskType]bool{*diskType: true}
+	}
+	var vids []needle.VolumeId
+	for dt := range diskTypes {
+		selected, err := collectVolumeIdsForTierChange(topologyInfo, volumeSizeLimitMb, dt, dataCenter, collectionPattern, fullPercentage, quietPeriod)
+		if err != nil {
+			return nil, err
+		}
+		vids = append(vids, selected...)
+	}
+	slices.Sort(vids)
+	vids = slices.Compact(vids)
+	return slices.DeleteFunc(vids, func(vid needle.VolumeId) bool { return remote[vid] }), nil
 }
 
 func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPattern string, vid needle.VolumeId, dest string, keepLocalDatFile bool, concurrency int) (err error) {
