@@ -21,6 +21,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 )
 
@@ -497,9 +498,155 @@ func TestPickTierUploadSources(t *testing.T) {
 	}
 }
 
+func TestSelectVolumesForDiskUsage(t *testing.T) {
+	vol := func(id uint32, modifiedAt int64) *master_pb.VolumeInformationMessage {
+		return &master_pb.VolumeInformationMessage{Id: id, Size: 40, ModifiedAtSecond: modifiedAt}
+	}
+	remote := vol(4, 1)
+	remote.RemoteStorageName = "s3.default"
+	big := func(id uint32, modifiedAt int64) *master_pb.VolumeInformationMessage {
+		v := vol(id, modifiedAt)
+		v.Size = 100
+		return v
+	}
+	superBlockOnly := vol(1, 1)
+	superBlockOnly.Size = super_block.SuperBlockSize
+	remoteBig := big(1, 1)
+	remoteBig.RemoteStorageName = "s3.default"
+	node := func(id string, disks ...*master_pb.DiskInfo) *master_pb.DataNodeInfo {
+		dn := &master_pb.DataNodeInfo{Id: id, DiskInfos: make(map[string]*master_pb.DiskInfo)}
+		for i, d := range disks {
+			d.DiskId = uint32(i)
+			for _, v := range d.VolumeInfos {
+				v.DiskId = d.DiskId
+			}
+			dn.DiskInfos[fmt.Sprint(i)] = d
+		}
+		return dn
+	}
+	disk := func(total, free uint64, vols ...*master_pb.VolumeInformationMessage) *master_pb.DiskInfo {
+		return &master_pb.DiskInfo{DiskTotalBytes: total, DiskFreeBytes: free, VolumeInfos: vols}
+	}
+	topo := func(nodes ...*master_pb.DataNodeInfo) *master_pb.TopologyInfo {
+		return &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{RackInfos: []*master_pb.RackInfo{{DataNodeInfos: nodes}}}}}
+	}
+	// n1: 95% used; 4 is already remote and 5 is not a candidate.
+	// n2: 99% used, fullest, so drained first; it shares volume 2 with n1.
+	// n3: 50% used. n4: reports no capacity.
+	cluster := topo(
+		node("n1", disk(1000, 50, vol(1, 30), vol(2, 10), vol(3, 20), remote, vol(5, 2), vol(6, 40))),
+		node("n2", disk(1000, 10, vol(8, 1), vol(9, 2), vol(10, 3), vol(11, 4), vol(2, 10))),
+		node("n3", disk(1000, 500, vol(7, 1))),
+		node("n4", disk(0, 0, vol(12, 1))),
+	)
+	candidates := []needle.VolumeId{1, 2, 3, 6, 7, 8, 9, 10, 11, 12}
+	for _, tc := range []struct {
+		name         string
+		topo         *master_pb.TopologyInfo
+		candidates   []needle.VolumeId
+		usagePercent int
+		want         []needle.VolumeId
+	}{
+		// n2 frees 135 bytes (990 - 855): 8, 9, 10, 11. n1 frees 95: 2, 3, 1
+		{"oldest first down to 95% of the limit", cluster, candidates, 90, []needle.VolumeId{1, 2, 3, 8, 9, 10, 11}},
+		// n2 frees 50 bytes (990 - 940): 8, 9. n1 is under 99%
+		{"disks under the limit keep their volumes", cluster, candidates, 99, []needle.VolumeId{8, 9}},
+		{"disk at the limit", cluster, []needle.VolumeId{7}, 50, []needle.VolumeId{7}},
+		{"no candidate on the full disks", cluster, []needle.VolumeId{7, 12}, 90, nil},
+		// a must free 95 bytes, b 65: volume 1 is enough for both
+		{"a pick frees every replica", topo(
+			node("a", disk(1000, 50, big(1, 1), big(2, 2))),
+			node("b", disk(1000, 80, big(1, 1), big(3, 2))),
+		), []needle.VolumeId{1, 2, 3}, 90, []needle.VolumeId{1}},
+		// b's replica of volume 1 is already remote, so tiering 1 frees nothing there
+		{"an already remote replica frees nothing", topo(
+			node("a", disk(1000, 50, big(1, 1), big(2, 2))),
+			node("b", disk(1000, 80, remoteBig, big(3, 2))),
+		), []needle.VolumeId{1, 2, 3}, 90, []needle.VolumeId{1, 3}},
+		// a must free 95 bytes: volume 1 holds only its super block and frees nothing
+		{"an empty volume frees nothing", topo(
+			node("a", disk(1000, 50, superBlockOnly, vol(2, 2), vol(3, 3), vol(4, 4))),
+		), []needle.VolumeId{1, 2, 3, 4}, 90, []needle.VolumeId{2, 3, 4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := selectVolumesForDiskUsage(tc.topo, tc.candidates, tc.usagePercent)
+			slices.Sort(got)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("want %v, got %v", tc.want, got)
+			}
+		})
+	}
+}
+
+// -diskUsageAbovePercent tiers the oldest volumes of a full disk, however far
+// they are from the volume size limit, and leaves other disks alone.
+func TestTierUploadDiskUsageTiersOldestVolumesOfFullDisk(t *testing.T) {
+	commandEnv, c := newTierUploadCluster(t,
+		[]*master_pb.VolumeInformationMessage{{Id: 1}, {Id: 2}, {Id: 3}},
+		[]*master_pb.VolumeInformationMessage{{Id: 4}},
+	)
+	const mb = 1024 * 1024
+	full, roomy := c.nodes[0].DiskInfos[""], c.nodes[1].DiskInfos[""]
+	// 90% used: draining to 80.75% frees 0.925MB, two half-full volumes
+	full.DiskTotalBytes, full.DiskFreeBytes = 10*mb, 1*mb
+	roomy.DiskTotalBytes, roomy.DiskFreeBytes = 10*mb, 9*mb
+	for i, v := range append(full.VolumeInfos, roomy.VolumeInfos...) {
+		v.Size, v.ModifiedAtSecond = mb/2, []int64{3, 1, 2, 1}[i]
+	}
+	if err := (&commandVolumeTierUpload{}).Do([]string{"-dest=s3.default", "-quietFor=1h", "-diskUsageAbovePercent=85"}, commandEnv, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if uploads, _ := c.result(); !slices.Equal(uploads, []uint32{2, 3}) {
+		t.Fatalf("want uploads of 2 and 3, got %v", uploads)
+	}
+}
+
+func TestTierUploadDiskUsageRejectsConflictingFlags(t *testing.T) {
+	for _, tc := range []struct{ arg, wantErr string }{
+		{"-keepLocalDatFile", "-keepLocalDatFile frees no disk space"},
+		{"-fullPercent=90", "-fullPercent does not apply"},
+	} {
+		err := (&commandVolumeTierUpload{}).Do([]string{"-dest=s3.default", "-diskUsageAbovePercent=90", tc.arg}, nil, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Fatalf("%s: want an error containing %q, got %v", tc.arg, tc.wantErr, err)
+		}
+	}
+	for _, args := range [][]string{
+		{"-volumeId=7", "-diskUsageAbovePercent=90"},
+		{"-volumeId=7", "-maxParallelization=2"},
+	} {
+		err := (&commandVolumeTierUpload{}).Do(append(args, "-dest=s3.default"), nil, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "not to -volumeId") {
+			t.Fatalf("%v: want a -volumeId error, got %v", args, err)
+		}
+	}
+	if err := (&commandVolumeTierUpload{}).Do([]string{"-dest=s3.default", "-diskUsageAbovePercent=100"}, nil, io.Discard); err == nil || !strings.Contains(err.Error(), "between 0 and 99") {
+		t.Fatalf("want a range error, got %v", err)
+	}
+}
+
 func TestTierUploadRequiresDest(t *testing.T) {
 	// the check runs before the command touches the cluster
 	if err := (&commandVolumeTierUpload{}).Do([]string{"-volumeId=7"}, nil, io.Discard); err == nil || !strings.Contains(err.Error(), "-dest") {
 		t.Fatalf("want a -dest error, got %v", err)
+	}
+}
+
+// With -dataCenter, a volume replicated across data centers uploads from a replica in that data center, so its bytes stay in that cloud.
+func TestPickTierUploadSourcesStaysInDataCenter(t *testing.T) {
+	node := func(id string, vids ...uint32) *master_pb.DataNodeInfo {
+		var vols []*master_pb.VolumeInformationMessage
+		for _, vid := range vids {
+			vols = append(vols, &master_pb.VolumeInformationMessage{Id: vid})
+		}
+		return &master_pb.DataNodeInfo{Id: id, DiskInfos: map[string]*master_pb.DiskInfo{"": {VolumeInfos: vols}}}
+	}
+	topo := &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{
+		{Id: "aws", RackInfos: []*master_pb.RackInfo{{Id: "r1", DataNodeInfos: []*master_pb.DataNodeInfo{node("b-aws", 1, 2)}}}},
+		{Id: "gcp", RackInfos: []*master_pb.RackInfo{{Id: "r1", DataNodeInfos: []*master_pb.DataNodeInfo{node("a-gcp", 1, 2)}}}},
+	}}
+	got := pickTierUploadSources(topo, []needle.VolumeId{1, 2}, "aws")
+	if got[1] != "b-aws" || got[2] != "b-aws" {
+		t.Fatalf("want both volumes sourced from b-aws, got %v", got)
 	}
 }

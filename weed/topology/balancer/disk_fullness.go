@@ -1,7 +1,7 @@
-// Package balancer holds balancing policy shared by the shell volume.balance
-// command and the maintenance balance worker so the two implementations do not
-// drift. It is dependency-light and takes plain values, so both the raw
-// master_pb world (shell) and the ActiveTopology world (worker) can call it.
+// Package balancer holds disk placement policy shared by shell commands and the
+// maintenance workers so the implementations do not drift. It is
+// dependency-light and takes plain values, so both the raw master_pb world
+// (shell) and the ActiveTopology world (worker) can call it.
 package balancer
 
 // DefaultMaxDiskUsagePercent is the default physical-disk high-water mark for
@@ -30,4 +30,26 @@ func DiskTooFullAfter(totalBytes, freeBytes, incomingBytes uint64, maxUsagePerce
 	}
 	usedAfter := float64(used) + float64(incomingBytes)
 	return usedAfter*100 >= float64(totalBytes)*float64(maxUsagePercent)
+}
+
+// diskUsageHysteresisPercent is the share of a usage limit that a disk over it
+// is drained to, so a disk hovering at the limit is not drained on every pass.
+const diskUsageHysteresisPercent = 95
+
+// BytesOverUsage returns how many bytes a disk used at or above
+// maxUsagePercent of totalBytes must free to drop to 95% of that limit. It
+// returns 0 when the limit is off (<= 0 or >= 100), the disk is under it, or
+// the disk reports no capacity. It computes in integers, so a disk exactly at
+// the limit counts as over it.
+func BytesOverUsage(totalBytes, freeBytes uint64, maxUsagePercent int) int64 {
+	if maxUsagePercent <= 0 || maxUsagePercent >= 100 || totalBytes == 0 || freeBytes > totalBytes {
+		return 0
+	}
+	used, percent := totalBytes-freeBytes, uint64(maxUsagePercent)
+	if used*100 < totalBytes*percent {
+		return 0
+	}
+	// totalBytes * percent * hysteresis / 10000, split so it cannot overflow
+	drained := percent * diskUsageHysteresisPercent
+	return int64(used - (totalBytes/10000*drained + totalBytes%10000*drained/10000))
 }
