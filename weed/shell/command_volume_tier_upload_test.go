@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"slices"
 	"strings"
@@ -172,6 +173,12 @@ type tierUploadCluster struct {
 	failStatus, failStatusAfterUpload bool
 	uploads                           []uint32
 	calls                             []string // "readonly n1", "writable n1", "unmount n2", ...
+	// overlap holds each upload until that many run at once, or for a second
+	overlap    int
+	running    int
+	peak       int
+	serverPeak int
+	inFlight   map[string]int
 }
 
 type tierUploadVolumeServer struct {
@@ -225,8 +232,24 @@ func (s *tierUploadVolumeServer) VolumeMount(context.Context, *volume_server_pb.
 func (s *tierUploadVolumeServer) VolumeTierMoveDatToRemote(req *volume_server_pb.VolumeTierMoveDatToRemoteRequest, _ volume_server_pb.VolumeServer_VolumeTierMoveDatToRemoteServer) error {
 	c := s.cluster
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.uploads = append(c.uploads, req.VolumeId)
+	c.running++
+	c.inFlight[s.name]++
+	c.peak = max(c.peak, c.running)
+	c.serverPeak = max(c.serverPeak, c.inFlight[s.name])
+	c.mu.Unlock()
+	for deadline := time.Now().Add(time.Second); ; time.Sleep(time.Millisecond) {
+		c.mu.Lock()
+		done := c.peak >= c.overlap || time.Now().After(deadline)
+		c.mu.Unlock()
+		if done {
+			break
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.running--
+	c.inFlight[s.name]--
 	if err := c.failUpload[req.VolumeId]; err != nil {
 		c.tiered[s.name] = c.tierOnFail
 		return err
@@ -279,7 +302,7 @@ func serveTierUploadTest(t *testing.T, register func(*grpc.Server)) int {
 // each holding full, quiet replicas of the given volumes.
 func newTierUploadCluster(t *testing.T, volumes ...[]*master_pb.VolumeInformationMessage) (*CommandEnv, *tierUploadCluster) {
 	t.Helper()
-	c := &tierUploadCluster{status: make(map[string]*volume_server_pb.VolumeStatusResponse), failMark: make(map[string]bool), tiered: make(map[string]bool), failUpload: make(map[uint32]error)}
+	c := &tierUploadCluster{status: make(map[string]*volume_server_pb.VolumeStatusResponse), failMark: make(map[string]bool), tiered: make(map[string]bool), failUpload: make(map[uint32]error), inFlight: make(map[string]int)}
 	for i, vols := range volumes {
 		name := fmt.Sprintf("n%d", i+1)
 		port := serveTierUploadTest(t, func(srv *grpc.Server) {
@@ -469,6 +492,68 @@ func TestTierUploadBatchContinuesPastFailedVolume(t *testing.T) {
 	}
 	if uploads, _ := c.result(); !slices.Equal(uploads, []uint32{1, 2, 3}) {
 		t.Fatalf("want uploads of 1, 2 and 3, got %v", uploads)
+	}
+}
+
+// Volumes 1 and 2 share n1, so they upload one after the other, while volume
+// 3 uploads from n2 alongside them. The fake holds each upload until three
+// run at once, so a batch that ran 1 and 2 together could not miss it.
+func TestTierUploadBatchUploadsOneVolumePerServer(t *testing.T) {
+	commandEnv, c := newTierUploadCluster(t,
+		[]*master_pb.VolumeInformationMessage{{Id: 1, Collection: "c"}, {Id: 2, Collection: "c"}},
+		[]*master_pb.VolumeInformationMessage{{Id: 3, Collection: "c"}},
+	)
+	c.overlap = 3
+	c.failUpload[1] = errUploadFailed
+	err := (&commandVolumeTierUpload{}).Do([]string{"-collection=c", "-dest=s3.default", "-quietFor=1h", "-maxParallelization=3"}, commandEnv, io.Discard)
+	if err == nil || !strings.HasPrefix(err.Error(), "volume 1: ") || strings.Contains(err.Error(), "volume 2: ") || strings.Contains(err.Error(), "volume 3: ") {
+		t.Fatalf("want an error for volume 1 only, got %v", err)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.peak != 2 || c.serverPeak != 1 || len(c.uploads) != 3 {
+		t.Fatalf("want 3 uploads, 2 at once, one per server, got %v, %d at once, %d per server", c.uploads, c.peak, c.serverPeak)
+	}
+}
+
+// The default uploads one volume at a time, in volume order.
+func TestTierUploadBatchIsSerialByDefault(t *testing.T) {
+	commandEnv, c := newTierUploadCluster(t,
+		[]*master_pb.VolumeInformationMessage{{Id: 3, Collection: "c"}, {Id: 1, Collection: "c"}},
+		[]*master_pb.VolumeInformationMessage{{Id: 2, Collection: "c"}, {Id: 4, Collection: "c"}},
+	)
+	if err := (&commandVolumeTierUpload{}).Do([]string{"-collection=c", "-dest=s3.default", "-quietFor=1h"}, commandEnv, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !slices.Equal(c.uploads, []uint32{1, 2, 3, 4}) || c.peak != 1 {
+		t.Fatalf("want uploads 1 to 4 one at a time, got %v with %d at once", c.uploads, c.peak)
+	}
+}
+
+func TestTierUploadRejectsZeroParallelization(t *testing.T) {
+	if err := (&commandVolumeTierUpload{}).Do([]string{"-dest=s3.default", "-maxParallelization=0"}, nil, io.Discard); err == nil || !strings.Contains(err.Error(), "-maxParallelization must be at least 1") {
+		t.Fatalf("want a -maxParallelization error, got %v", err)
+	}
+}
+
+func TestPickTierUploadSources(t *testing.T) {
+	// volumes 1, 2 and 4 on n1 and n2, volume 3 on n1 only; n1's replica of
+	// volume 4 is already tiered, so it wins over the less busy n2
+	topo := tierUploadTopo(map[string]*master_pb.VolumeInformationMessage{"n1": {Id: 1}, "n2": {Id: 1}})
+	for _, dn := range topo.DataCenterInfos[0].RackInfos[0].DataNodeInfos {
+		vols := []*master_pb.VolumeInformationMessage{{Id: 2}, {Id: 4}}
+		if dn.Id == "n1" {
+			vols[1].RemoteStorageName = "s3.default"
+			vols = append(vols, &master_pb.VolumeInformationMessage{Id: 3})
+		}
+		dn.DiskInfos[""].VolumeInfos = append(dn.DiskInfos[""].VolumeInfos, vols...)
+	}
+	got := pickTierUploadSources(topo, []needle.VolumeId{1, 2, 3, 4, 5}, "")
+	want := map[needle.VolumeId]string{1: "n1", 2: "n2", 3: "n1", 4: "n1"}
+	if !maps.Equal(got, want) {
+		t.Fatalf("want %v, got %v", want, got)
 	}
 }
 

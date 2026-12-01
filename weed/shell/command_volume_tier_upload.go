@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -57,7 +58,7 @@ func (c *commandVolumeTierUpload) Name() string {
 func (c *commandVolumeTierUpload) Help() string {
 	return `upload the dat file of a volume to a remote tier
 
-	volume.tier.upload [-collection=""] [-dataCenter=<dc>] [-fullPercent=95] [-quietFor=1h] -dest=<storage_backend>
+	volume.tier.upload [-collection=""] [-dataCenter=<dc>] [-fullPercent=95] [-quietFor=1h] [-maxParallelization=1] -dest=<storage_backend>
 	volume.tier.upload [-collection=""] -volumeId=<volume_id> -dest=<storage_backend> [-keepLocalDatFile] [-concurrency=<n>]
 
 	e.g.:
@@ -81,6 +82,9 @@ func (c *commandVolumeTierUpload) Help() string {
 
 	The index file is still local, and the same O(1) disk read is applied to the remote file.
 
+	Batch mode uploads up to -maxParallelization volumes at a time, never two
+	from the same volume server, whose network bounds its uploads.
+
 	Each replica keeps its own local index pointing at the same remote object,
 	so the volume keeps its replica count for reads after tiering.
 
@@ -103,12 +107,16 @@ func (c *commandVolumeTierUpload) Do(args []string, commandEnv *CommandEnv, writ
 	keepLocalDatFile := tierCommand.Bool("keepLocalDatFile", false, "whether keep local dat file")
 	disk := tierCommand.String("disk", "", "[hdd|ssd|<tag>] hard drive or solid state drive or any tag")
 	concurrency := tierCommand.Int("concurrency", 0, "multipart upload concurrency (0 = backend default)")
+	maxParallelization := tierCommand.Int("maxParallelization", 1, "upload up to X volumes at a time, at most one per volume server")
 	if err = tierCommand.Parse(args); err != nil {
 		return err
 	}
 
 	if err = validateTierConcurrency(*concurrency); err != nil {
 		return err
+	}
+	if *maxParallelization < 1 {
+		return fmt.Errorf("-maxParallelization must be at least 1, got %d", *maxParallelization)
 	}
 
 	if err = commandEnv.confirmIsLocked(args); err != nil {
@@ -125,7 +133,7 @@ func (c *commandVolumeTierUpload) Do(args []string, commandEnv *CommandEnv, writ
 
 	// volumeId is provided
 	if vid != 0 {
-		return doVolumeTierUpload(commandEnv, writer, *collection, vid, *dest, *keepLocalDatFile, *concurrency)
+		return doVolumeTierUpload(commandEnv, writer, *collection, vid, "", *dest, *keepLocalDatFile, *concurrency)
 	}
 
 	topologyInfo, volumeSizeLimitMb, err := collectTopologyInfo(commandEnv, 0)
@@ -137,15 +145,35 @@ func (c *commandVolumeTierUpload) Do(args []string, commandEnv *CommandEnv, writ
 		return err
 	}
 	fmt.Printf("tier upload volumes: %v\n", volumeIds)
-	var errs []error
-	for _, vid := range volumeIds {
-		if err = doVolumeTierUpload(commandEnv, writer, *collection, vid, *dest, *keepLocalDatFile, *concurrency); err != nil {
-			fmt.Fprintf(writer, "volume %d tier upload failed: %v\n", vid, err)
-			errs = append(errs, fmt.Errorf("volume %d: %w", vid, err))
-			continue
-		}
-	}
 
+	var sources map[needle.VolumeId]string
+	if *maxParallelization > 1 {
+		sources = pickTierUploadSources(topologyInfo, volumeIds, *dataCenter)
+	}
+	// One task group per source server uploads its volumes one at a time, so
+	// no server's network carries two uploads. A serial run is one group.
+	var groups [][]ErrorWaitGroupTask
+	groupOf := make(map[string]int)
+	writer = &lockedWriter{w: writer}
+	errs := make([]error, len(volumeIds))
+	for n, vid := range volumeIds {
+		source := sources[vid]
+		i, found := groupOf[source]
+		if !found {
+			i = len(groups)
+			groupOf[source] = i
+			groups = append(groups, nil)
+		}
+		groups[i] = append(groups[i], func() error {
+			// keep going: one failed volume must not block the rest
+			if err := doVolumeTierUpload(commandEnv, writer, *collection, vid, source, *dest, *keepLocalDatFile, *concurrency); err != nil {
+				fmt.Fprintf(writer, "volume %d tier upload failed: %v\n", vid, err)
+				errs[n] = fmt.Errorf("volume %d: %w", vid, err)
+			}
+			return nil
+		})
+	}
+	_ = executeParallelTaskGroups(*maxParallelization, groups)
 	return errors.Join(errs...)
 }
 
@@ -179,7 +207,48 @@ func collectVolumeIdsForTierUpload(topologyInfo *master_pb.TopologyInfo, volumeS
 	return slices.DeleteFunc(vids, func(vid needle.VolumeId) bool { return remote[vid] }), nil
 }
 
-func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPattern string, vid needle.VolumeId, dest string, keepLocalDatFile bool, concurrency int) (err error) {
+// pickTierUploadSources picks each volume's upload source as doVolumeTierUpload
+// would, an already-tiered replica first; otherwise it spreads the uploads,
+// each volume in order going to its replica server with the fewest uploads so
+// far, the lowest id on a tie. With dataCenter set, only that data center's
+// replicas are sources, so the upload stays in its own cloud.
+func pickTierUploadSources(topoInfo *master_pb.TopologyInfo, volumeIds []needle.VolumeId, dataCenter string) map[needle.VolumeId]string {
+	replicas := make(map[needle.VolumeId][]string)
+	tiered := make(map[needle.VolumeId]string)
+	eachDataNode(topoInfo, func(dc DataCenterId, rack RackId, dn *master_pb.DataNodeInfo) {
+		if dataCenter != "" && string(dc) != dataCenter {
+			return
+		}
+		for _, disk := range dn.DiskInfos {
+			for _, v := range disk.VolumeInfos {
+				vid := needle.VolumeId(v.Id)
+				replicas[vid] = append(replicas[vid], dn.Id)
+				if t := tiered[vid]; v.RemoteStorageName != "" && (t == "" || dn.Id < t) {
+					tiered[vid] = dn.Id
+				}
+			}
+		}
+	})
+	uploads := make(map[string]int)
+	sources := make(map[needle.VolumeId]string)
+	for _, vid := range volumeIds {
+		source := tiered[vid]
+		if source == "" && len(replicas[vid]) > 0 {
+			source = slices.MinFunc(replicas[vid], func(a, b string) int {
+				return cmp.Or(cmp.Compare(uploads[a], uploads[b]), strings.Compare(a, b))
+			})
+		}
+		if source != "" {
+			uploads[source]++
+			sources[vid] = source
+		}
+	}
+	return sources
+}
+
+// doVolumeTierUpload uploads the volume from preferredSource, or from any
+// replica when it is empty. An already-tiered replica always goes first.
+func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPattern string, vid needle.VolumeId, preferredSource string, dest string, keepLocalDatFile bool, concurrency int) (err error) {
 	// find volume location
 	topoInfo, _, err := collectTopologyInfo(commandEnv, 0)
 	if err != nil {
@@ -210,6 +279,10 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 	holders, err := readRemoteObjectHolders(context.Background(), commandEnv.option.GrpcDialOption, vid, existingLocations)
 	if err != nil {
 		return fmt.Errorf("read volume %d status: %v", vid, err)
+	}
+	// a preferred source that no longer holds the volume leaves the first replica
+	if i := slices.IndexFunc(existingLocations, func(l wdclient.Location) bool { return l.Url == preferredSource }); i > 0 {
+		existingLocations[0], existingLocations[i] = existingLocations[i], existingLocations[0]
 	}
 	isTiered := func(location wdclient.Location) bool { return len(holders.files[location.ServerAddress()]) > 0 }
 	if i := slices.IndexFunc(existingLocations, isTiered); i > 0 {
@@ -433,7 +506,7 @@ func uploadDatToRemoteTier(grpcDialOption grpc.DialOption, writer io.Writer, vol
 
 			processingSpeed := float64(resp.Processed-lastProcessed) / 1024.0 / 1024.0
 
-			fmt.Fprintf(writer, "copied %.2f%%, %d bytes, %.2fMB/s\n", resp.ProcessedPercentage, resp.Processed, processingSpeed)
+			fmt.Fprintf(writer, "volume %d copied %.2f%%, %d bytes, %.2fMB/s\n", volumeId, resp.ProcessedPercentage, resp.Processed, processingSpeed)
 
 			lastProcessed = resp.Processed
 		}
