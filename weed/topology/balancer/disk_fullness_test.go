@@ -29,3 +29,30 @@ func TestDiskTooFullAfter(t *testing.T) {
 		})
 	}
 }
+
+func TestBytesOverUsage(t *testing.T) {
+	const pb = uint64(1) << 50
+	tests := []struct {
+		name        string
+		total, free uint64
+		pct         int
+		want        int64
+	}{
+		{"disabled at 0", 1000, 10, 0, 0},
+		{"disabled at 100", 1000, 10, 100, 0},
+		{"not reported (total 0)", 0, 0, 90, 0},
+		{"below mark", 1000, 200, 90, 0},  // 80% used
+		{"at mark", 1000, 100, 90, 45},    // 900 used, drains to 855
+		{"above mark", 1000, 10, 90, 135}, // 990 used, drains to 855
+		{"one byte under mark", 1000, 101, 90, 0},
+		{"large disk does not overflow", 8 * pb, 0, 90, 1306043891937444}, // 8PiB*8550 exceeds uint64
+		{"free exceeds total (defensive)", 1000, 2000, 90, 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := BytesOverUsage(tc.total, tc.free, tc.pct); got != tc.want {
+				t.Errorf("BytesOverUsage(%d,%d,%d) = %d, want %d", tc.total, tc.free, tc.pct, got, tc.want)
+			}
+		})
+	}
+}

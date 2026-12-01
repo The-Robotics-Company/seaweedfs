@@ -25,6 +25,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
+	"github.com/seaweedfs/seaweedfs/weed/topology/balancer"
 
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
@@ -59,6 +61,7 @@ func (c *commandVolumeTierUpload) Help() string {
 	return `upload the dat file of a volume to a remote tier
 
 	volume.tier.upload [-collection=""] [-dataCenter=<dc>] [-fullPercent=95] [-quietFor=1h] [-maxParallelization=1] -dest=<storage_backend>
+	volume.tier.upload [-collection=""] [-dataCenter=<dc>] -diskUsageAbovePercent=<percent> [-quietFor=1h] [-maxParallelization=1] -dest=<storage_backend>
 	volume.tier.upload [-collection=""] -volumeId=<volume_id> -dest=<storage_backend> [-keepLocalDatFile] [-concurrency=<n>]
 
 	e.g.:
@@ -85,6 +88,11 @@ func (c *commandVolumeTierUpload) Help() string {
 	Batch mode uploads up to -maxParallelization volumes at a time, never two
 	from the same volume server, whose network bounds its uploads.
 
+	With -diskUsageAbovePercent, batch mode tiers the oldest quiet volumes of
+	each physical disk used at or above that percentage, the disk with the most
+	bytes over the limit first, until its usage would drop to 95% of the limit,
+	whatever their size, so -fullPercent does not apply.
+
 	Each replica keeps its own local index pointing at the same remote object,
 	so the volume keeps its replica count for reads after tiering.
 
@@ -108,6 +116,7 @@ func (c *commandVolumeTierUpload) Do(args []string, commandEnv *CommandEnv, writ
 	disk := tierCommand.String("disk", "", "[hdd|ssd|<tag>] hard drive or solid state drive or any tag")
 	concurrency := tierCommand.Int("concurrency", 0, "multipart upload concurrency (0 = backend default)")
 	maxParallelization := tierCommand.Int("maxParallelization", 1, "upload up to X volumes at a time, at most one per volume server")
+	diskUsageAbovePercent := tierCommand.Int("diskUsageAbovePercent", 0, "tier the oldest volumes of each physical disk used at or above this percentage; 0 disables")
 	if err = tierCommand.Parse(args); err != nil {
 		return err
 	}
@@ -117,6 +126,22 @@ func (c *commandVolumeTierUpload) Do(args []string, commandEnv *CommandEnv, writ
 	}
 	if *maxParallelization < 1 {
 		return fmt.Errorf("-maxParallelization must be at least 1, got %d", *maxParallelization)
+	}
+	if *diskUsageAbovePercent < 0 || *diskUsageAbovePercent >= 100 {
+		return fmt.Errorf("-diskUsageAbovePercent must be between 0 and 99, got %d", *diskUsageAbovePercent)
+	}
+	setFlags := make(map[string]bool)
+	tierCommand.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+	if *volumeId != 0 && (setFlags["diskUsageAbovePercent"] || setFlags["maxParallelization"]) {
+		return fmt.Errorf("-diskUsageAbovePercent and -maxParallelization apply to batch mode, not to -volumeId")
+	}
+	if *diskUsageAbovePercent > 0 {
+		if *keepLocalDatFile {
+			return fmt.Errorf("-keepLocalDatFile frees no disk space, so it cannot be combined with -diskUsageAbovePercent")
+		}
+		if setFlags["fullPercent"] {
+			return fmt.Errorf("-fullPercent does not apply with -diskUsageAbovePercent")
+		}
 	}
 
 	if err = commandEnv.confirmIsLocked(args); err != nil {
@@ -140,10 +165,19 @@ func (c *commandVolumeTierUpload) Do(args []string, commandEnv *CommandEnv, writ
 	if err != nil {
 		return err
 	}
-	volumeIds, err := collectVolumeIdsForTierUpload(topologyInfo, volumeSizeLimitMb, tierUploadDiskType(*disk), *dataCenter, *collection, *fullPercentage, *quietPeriod)
+	fullPercent := *fullPercentage
+	if *diskUsageAbovePercent > 0 {
+		// a full disk may hold volumes far from the size limit
+		fullPercent = 0
+	}
+	volumeIds, err := collectVolumeIdsForTierUpload(topologyInfo, volumeSizeLimitMb, tierUploadDiskType(*disk), *dataCenter, *collection, fullPercent, *quietPeriod)
 	if err != nil {
 		return err
 	}
+	if *diskUsageAbovePercent > 0 {
+		volumeIds = selectVolumesForDiskUsage(topologyInfo, volumeIds, *diskUsageAbovePercent)
+	}
+	slices.Sort(volumeIds)
 	fmt.Printf("tier upload volumes: %v\n", volumeIds)
 
 	var sources map[needle.VolumeId]string
@@ -244,6 +278,63 @@ func pickTierUploadSources(topoInfo *master_pb.TopologyInfo, volumeIds []needle.
 		}
 	}
 	return sources
+}
+
+// selectVolumesForDiskUsage picks, among candidates, the oldest volumes of each
+// physical disk used at or above maxUsagePercent, the disk with the most bytes
+// over the limit first, until balancer.BytesOverUsage is met. Tiering a volume
+// frees each of its local replicas, so a pick counts toward every disk holding
+// one. A volume holding only its super block frees nothing and is skipped.
+func selectVolumesForDiskUsage(topoInfo *master_pb.TopologyInfo, candidates []needle.VolumeId, maxUsagePercent int) []needle.VolumeId {
+	type physicalDisk struct {
+		node    string
+		id      uint32
+		toFree  int64
+		volumes []*master_pb.VolumeInformationMessage
+	}
+	var disks []*physicalDisk
+	holders := make(map[uint32][]*physicalDisk)
+	eachDataNode(topoInfo, func(dc DataCenterId, rack RackId, dn *master_pb.DataNodeInfo) {
+		for _, diskInfo := range dn.DiskInfos {
+			for _, pd := range diskInfo.SplitByPhysicalDisk() {
+				d := &physicalDisk{node: dn.Id, id: pd.DiskId, volumes: pd.VolumeInfos,
+					toFree: balancer.BytesOverUsage(pd.DiskTotalBytes, pd.DiskFreeBytes, maxUsagePercent)}
+				disks = append(disks, d)
+				for _, v := range pd.VolumeInfos {
+					if v.RemoteStorageName == "" {
+						holders[v.Id] = append(holders[v.Id], d)
+					}
+				}
+			}
+		}
+	})
+	slices.SortFunc(disks, func(a, b *physicalDisk) int {
+		return cmp.Or(cmp.Compare(b.toFree, a.toFree), strings.Compare(a.node, b.node), cmp.Compare(a.id, b.id))
+	})
+	candidate := make(map[uint32]bool)
+	for _, vid := range candidates {
+		candidate[uint32(vid)] = true
+	}
+	var selected []needle.VolumeId
+	for _, d := range disks {
+		oldestFirst := slices.SortedFunc(slices.Values(d.volumes), func(a, b *master_pb.VolumeInformationMessage) int {
+			return cmp.Or(cmp.Compare(a.ModifiedAtSecond, b.ModifiedAtSecond), cmp.Compare(a.Id, b.Id))
+		})
+		for _, v := range oldestFirst {
+			if d.toFree <= 0 {
+				break
+			}
+			if v.RemoteStorageName != "" || !candidate[v.Id] || v.Size <= super_block.SuperBlockSize {
+				continue
+			}
+			candidate[v.Id] = false
+			selected = append(selected, needle.VolumeId(v.Id))
+			for _, holder := range holders[v.Id] {
+				holder.toFree -= int64(v.Size)
+			}
+		}
+	}
+	return selected
 }
 
 // doVolumeTierUpload uploads the volume from preferredSource, or from any
