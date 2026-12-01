@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -422,6 +423,29 @@ func assertTierUploadLeavesReplicasFrozen(t *testing.T, commandEnv *CommandEnv, 
 	}
 	if _, calls := c.result(); !slices.Equal(slices.Sorted(slices.Values(calls)), []string{"readonly n1", "readonly n2"}) {
 		t.Fatalf("want both replicas left frozen, got %v", calls)
+	}
+}
+
+// The batch selects volumes on a disk with no free volume slot, in volume id
+// order, and keeps going past a failed volume. -disk=hdd leaves ssd volume 4 out.
+func TestTierUploadBatchContinuesPastFailedVolume(t *testing.T) {
+	commandEnv, c := newTierUploadCluster(t, []*master_pb.VolumeInformationMessage{
+		{Id: 3, Collection: "c"},
+		{Id: 1, Collection: "c"},
+		{Id: 2, Collection: "c"},
+		{Id: 4, Collection: "c", DiskType: "ssd"},
+	})
+	c.failUpload[1] = errUploadFailed
+	var out bytes.Buffer
+	err := (&commandVolumeTierUpload{}).Do([]string{"-collection=c", "-dest=s3.default", "-quietFor=1h", "-disk=hdd"}, commandEnv, &out)
+	if err == nil || !strings.HasPrefix(err.Error(), "volume 1: ") || strings.Contains(err.Error(), "volume 2: ") {
+		t.Fatalf("want an error for volume 1 only, got %v", err)
+	}
+	if !strings.Contains(out.String(), "volume 1 tier upload failed: ") {
+		t.Fatalf("want the volume 1 failure printed, got %q", out.String())
+	}
+	if uploads, _ := c.result(); !slices.Equal(uploads, []uint32{1, 2, 3}) {
+		t.Fatalf("want uploads of 1, 2 and 3, got %v", uploads)
 	}
 }
 
