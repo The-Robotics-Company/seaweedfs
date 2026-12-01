@@ -1965,6 +1965,11 @@ type VolumeStatusResponse struct {
 	VolumeSize       uint64                 `protobuf:"varint,2,opt,name=volume_size,json=volumeSize,proto3" json:"volume_size,omitempty"`
 	FileCount        uint64                 `protobuf:"varint,3,opt,name=file_count,json=fileCount,proto3" json:"file_count,omitempty"`
 	FileDeletedCount uint64                 `protobuf:"varint,4,opt,name=file_deleted_count,json=fileDeletedCount,proto3" json:"file_deleted_count,omitempty"`
+	// why is_read_only is set, so a caller can restore the exact state after
+	// a temporary mark; a server that predates them leaves all three false
+	NoWriteOrDelete  bool `protobuf:"varint,5,opt,name=no_write_or_delete,json=noWriteOrDelete,proto3" json:"no_write_or_delete,omitempty"`
+	NoWriteCanDelete bool `protobuf:"varint,6,opt,name=no_write_can_delete,json=noWriteCanDelete,proto3" json:"no_write_can_delete,omitempty"`
+	DiskSpaceLow     bool `protobuf:"varint,7,opt,name=disk_space_low,json=diskSpaceLow,proto3" json:"disk_space_low,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -2025,6 +2030,27 @@ func (x *VolumeStatusResponse) GetFileDeletedCount() uint64 {
 		return x.FileDeletedCount
 	}
 	return 0
+}
+
+func (x *VolumeStatusResponse) GetNoWriteOrDelete() bool {
+	if x != nil {
+		return x.NoWriteOrDelete
+	}
+	return false
+}
+
+func (x *VolumeStatusResponse) GetNoWriteCanDelete() bool {
+	if x != nil {
+		return x.NoWriteCanDelete
+	}
+	return false
+}
+
+func (x *VolumeStatusResponse) GetDiskSpaceLow() bool {
+	if x != nil {
+		return x.DiskSpaceLow
+	}
+	return false
 }
 
 type GetStateRequest struct {
@@ -7464,7 +7490,7 @@ const file_volume_server_proto_rawDesc = "" +
 	"\x17VolumeConfigureResponse\x12\x14\n" +
 	"\x05error\x18\x01 \x01(\tR\x05error\"2\n" +
 	"\x13VolumeStatusRequest\x12\x1b\n" +
-	"\tvolume_id\x18\x01 \x01(\rR\bvolumeId\"\xa6\x01\n" +
+	"\tvolume_id\x18\x01 \x01(\rR\bvolumeId\"\xa8\x02\n" +
 	"\x14VolumeStatusResponse\x12 \n" +
 	"\fis_read_only\x18\x01 \x01(\bR\n" +
 	"isReadOnly\x12\x1f\n" +
@@ -7472,7 +7498,10 @@ const file_volume_server_proto_rawDesc = "" +
 	"volumeSize\x12\x1d\n" +
 	"\n" +
 	"file_count\x18\x03 \x01(\x04R\tfileCount\x12,\n" +
-	"\x12file_deleted_count\x18\x04 \x01(\x04R\x10fileDeletedCount\"\x11\n" +
+	"\x12file_deleted_count\x18\x04 \x01(\x04R\x10fileDeletedCount\x12+\n" +
+	"\x12no_write_or_delete\x18\x05 \x01(\bR\x0fnoWriteOrDelete\x12-\n" +
+	"\x13no_write_can_delete\x18\x06 \x01(\bR\x10noWriteCanDelete\x12$\n" +
+	"\x0edisk_space_low\x18\a \x01(\bR\fdiskSpaceLow\"\x11\n" +
 	"\x0fGetStateRequest\"M\n" +
 	"\x10GetStateResponse\x129\n" +
 	"\x05state\x18\x01 \x01(\v2#.volume_server_pb.VolumeServerStateR\x05state\"L\n" +

@@ -47,6 +47,10 @@ type tierDownloadCluster struct {
 	// markFails applies the readonly mark, then fails as a lost master notification does
 	markFails  map[pb.ServerAddress]bool
 	mountFails map[pb.ServerAddress]bool
+	// reportsReasons makes VolumeStatus say why a replica is read-only, as
+	// servers do since the reasons were added; a read-only replica that is not
+	// frozen then accepts deletes
+	reportsReasons bool
 }
 
 type tierDownloadTestServer struct {
@@ -102,7 +106,12 @@ func (s *tierDownloadTestServer) VolumeStatus(context.Context, *volume_server_pb
 	c := s.cluster
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return &volume_server_pb.VolumeStatusResponse{IsReadOnly: !c.writable[s.addr] || c.frozen[s.addr]}, nil
+	resp := &volume_server_pb.VolumeStatusResponse{IsReadOnly: !c.writable[s.addr] || c.frozen[s.addr]}
+	if c.reportsReasons {
+		resp.NoWriteOrDelete = c.frozen[s.addr]
+		resp.NoWriteCanDelete = resp.IsReadOnly && !resp.NoWriteOrDelete
+	}
+	return resp, nil
 }
 
 func (s *tierDownloadTestServer) VolumeMarkReadonly(_ context.Context, req *volume_server_pb.VolumeMarkReadonlyRequest) (*volume_server_pb.VolumeMarkReadonlyResponse, error) {
@@ -334,22 +343,26 @@ func TestTierDownloadCopiesFromSsdSourceOntoHddReplica(t *testing.T) {
 }
 
 func TestTierDownloadRestoresSourceAfterBlockingDeletes(t *testing.T) {
-	for _, writable := range []bool{false, true} {
-		c := newTierDownloadCluster(t, tierReplicaLocal, tierReplicaRemote, tierReplicaRemote)
-		source := c.servers[0]
-		c.writable[source] = writable
-		if err := c.run(t); err != nil {
-			t.Fatalf("tier download (writable=%v): %v", writable, err)
-		}
-		c.assertAllLocal(t)
-		if c.frozen[source] {
-			t.Errorf("writable=%v: source still blocks deletes after the command", writable)
-		}
-		if c.writable[source] != writable {
-			t.Errorf("writable=%v: source writable state changed to %v", writable, c.writable[source])
-		}
-		if !writable && c.remounts[source] != 1 {
-			t.Errorf("readonly source should reload its persisted state once, got %d remounts", c.remounts[source])
+	for _, reportsReasons := range []bool{false, true} {
+		for _, writable := range []bool{false, true} {
+			c := newTierDownloadCluster(t, tierReplicaLocal, tierReplicaRemote, tierReplicaRemote)
+			c.reportsReasons = reportsReasons
+			source := c.servers[0]
+			c.writable[source] = writable
+			if err := c.run(t); err != nil {
+				t.Fatalf("tier download (reasons=%v, writable=%v): %v", reportsReasons, writable, err)
+			}
+			c.assertAllLocal(t)
+			if c.frozen[source] {
+				t.Errorf("reasons=%v, writable=%v: source still blocks deletes after the command", reportsReasons, writable)
+			}
+			if c.writable[source] != writable {
+				t.Errorf("reasons=%v, writable=%v: source writable state changed to %v", reportsReasons, writable, c.writable[source])
+			}
+			// only a server that does not say why it is read-only is reloaded
+			if want := map[bool]int{true: 0, false: 1}[writable || reportsReasons]; c.remounts[source] != want {
+				t.Errorf("reasons=%v, writable=%v: want %d remounts, got %d", reportsReasons, writable, want, c.remounts[source])
+			}
 		}
 	}
 }

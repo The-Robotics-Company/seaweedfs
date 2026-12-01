@@ -106,8 +106,8 @@ type tierUploadCluster struct {
 	fakeDiscoveryServer
 	mu         sync.Mutex
 	nodes      []*master_pb.DataNodeInfo
-	readOnly   map[string]bool // node name -> replica read-only before the run
-	failMark   map[string]bool // node name -> VolumeMarkReadonly applies the mark, then fails
+	status     map[string]*volume_server_pb.VolumeStatusResponse // node name -> replica state before the run
+	failMark   map[string]bool                                   // node name -> VolumeMarkReadonly applies the mark, then fails
 	failUpload map[uint32]error
 	// tierOnFail makes a failed upload leave the source tiered, as when the
 	// stream breaks after the remote copy is attached
@@ -134,10 +134,17 @@ func (s *tierUploadVolumeServer) record(call string) {
 func (s *tierUploadVolumeServer) VolumeStatus(context.Context, *volume_server_pb.VolumeStatusRequest) (*volume_server_pb.VolumeStatusResponse, error) {
 	s.cluster.mu.Lock()
 	defer s.cluster.mu.Unlock()
-	return &volume_server_pb.VolumeStatusResponse{IsReadOnly: s.cluster.readOnly[s.name]}, nil
+	if status, found := s.cluster.status[s.name]; found {
+		return status, nil
+	}
+	return &volume_server_pb.VolumeStatusResponse{}, nil
 }
 
-func (s *tierUploadVolumeServer) VolumeMarkReadonly(context.Context, *volume_server_pb.VolumeMarkReadonlyRequest) (*volume_server_pb.VolumeMarkReadonlyResponse, error) {
+func (s *tierUploadVolumeServer) VolumeMarkReadonly(_ context.Context, req *volume_server_pb.VolumeMarkReadonlyRequest) (*volume_server_pb.VolumeMarkReadonlyResponse, error) {
+	if req.CanDelete {
+		s.record("readonly-candelete")
+		return &volume_server_pb.VolumeMarkReadonlyResponse{}, nil
+	}
 	s.record("readonly")
 	if s.cluster.failMark[s.name] {
 		return nil, fmt.Errorf("master unreachable")
@@ -213,7 +220,7 @@ func serveTierUploadTest(t *testing.T, register func(*grpc.Server)) int {
 // each holding full, quiet replicas of the given volumes.
 func newTierUploadCluster(t *testing.T, volumes ...[]*master_pb.VolumeInformationMessage) (*CommandEnv, *tierUploadCluster) {
 	t.Helper()
-	c := &tierUploadCluster{readOnly: make(map[string]bool), failMark: make(map[string]bool), tiered: make(map[string]bool), failUpload: make(map[uint32]error)}
+	c := &tierUploadCluster{status: make(map[string]*volume_server_pb.VolumeStatusResponse), failMark: make(map[string]bool), tiered: make(map[string]bool), failUpload: make(map[uint32]error)}
 	for i, vols := range volumes {
 		name := fmt.Sprintf("n%d", i+1)
 		port := serveTierUploadTest(t, func(srv *grpc.Server) {
@@ -253,18 +260,34 @@ func runTierUploadVolume7(t *testing.T, commandEnv *CommandEnv) error {
 	return (&commandVolumeTierUpload{}).Do([]string{"-volumeId=7", "-collection=c", "-dest=s3.default"}, commandEnv, io.Discard)
 }
 
-// A failed upload puts every replica back as it was: a writable one is marked
-// writable again, a read-only one reloads its persisted state.
+// A failed upload puts every replica back exactly as it was, by the reasons
+// VolumeStatus gave for its read-only state before the freeze.
 func TestTierUploadRestoresReplicasAfterFailedUpload(t *testing.T) {
-	commandEnv, c := newTierUploadCluster(t, twoReplicasOfVolume7()...)
-	c.readOnly["n2"] = true
-	c.failUpload[7] = errUploadFailed
-	if err := runTierUploadVolume7(t, commandEnv); err == nil || !strings.Contains(err.Error(), "backend unavailable") {
-		t.Fatalf("want the upload error, got %v", err)
-	}
-	want := []string{"readonly n1", "readonly n2", "writable n1", "unmount n2", "mount n2"}
-	if _, calls := c.result(); !slices.Equal(calls, want) {
-		t.Fatalf("want %v, got %v", want, calls)
+	for _, tc := range []struct {
+		name    string
+		status  *volume_server_pb.VolumeStatusResponse
+		restore []string
+	}{
+		{"writable", &volume_server_pb.VolumeStatusResponse{}, []string{"writable n2"}},
+		{"readonly", &volume_server_pb.VolumeStatusResponse{IsReadOnly: true, NoWriteOrDelete: true}, nil},
+		{"readonly can delete", &volume_server_pb.VolumeStatusResponse{IsReadOnly: true, NoWriteCanDelete: true}, []string{"readonly-candelete n2"}},
+		{"disk space low", &volume_server_pb.VolumeStatusResponse{IsReadOnly: true, DiskSpaceLow: true}, []string{"writable n2"}},
+		{"readonly can delete on a low disk", &volume_server_pb.VolumeStatusResponse{IsReadOnly: true, NoWriteCanDelete: true, DiskSpaceLow: true}, []string{"readonly-candelete n2"}},
+		// a server that predates the reasons reloads its persisted state
+		{"readonly on an old server", &volume_server_pb.VolumeStatusResponse{IsReadOnly: true}, []string{"unmount n2", "mount n2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			commandEnv, c := newTierUploadCluster(t, twoReplicasOfVolume7()...)
+			c.status["n2"] = tc.status
+			c.failUpload[7] = errUploadFailed
+			if err := runTierUploadVolume7(t, commandEnv); err == nil || !strings.Contains(err.Error(), "backend unavailable") {
+				t.Fatalf("want the upload error, got %v", err)
+			}
+			want := append([]string{"readonly n1", "readonly n2", "writable n1"}, tc.restore...)
+			if _, calls := c.result(); !slices.Equal(calls, want) {
+				t.Fatalf("want %v, got %v", want, calls)
+			}
+		})
 	}
 }
 

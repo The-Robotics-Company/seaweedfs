@@ -2253,11 +2253,16 @@ impl VolumeServer for VolumeGrpcService {
         // Go uses v.DataBackend.GetStat() which returns the actual .dat file size
         let volume_size = vol.dat_file_size().unwrap_or(0);
 
+        let (is_read_only, no_write_or_delete, no_write_can_delete, disk_space_low) =
+            vol.read_only_reasons();
         Ok(Response::new(volume_server_pb::VolumeStatusResponse {
-            is_read_only: vol.is_read_only(),
+            is_read_only,
             volume_size,
             file_count: vol.file_count() as u64,
             file_deleted_count: vol.deleted_count() as u64,
+            no_write_or_delete,
+            no_write_can_delete,
+            disk_space_low,
         }))
     }
 
@@ -13399,6 +13404,58 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(vif_path).unwrap()).unwrap();
         assert!(vif.expire_at_sec >= before + ttl.to_seconds());
         assert!(vif.expire_at_sec <= before + ttl.to_seconds() + 5);
+    }
+
+    /// VolumeStatus says why a volume is read-only, so the shell can undo a
+    /// temporary mark exactly instead of reloading the volume. Each case
+    /// starts from a fresh volume.
+    #[tokio::test]
+    async fn test_volume_status_reports_read_only_reasons() {
+        let cases: [(
+            fn(&crate::storage::volume::Volume),
+            (bool, bool, bool, bool),
+        ); 4] = [
+            (|_| {}, (false, false, false, false)),
+            (
+                |v| v.set_read_only_persist(false, false).unwrap(),
+                (true, true, false, false),
+            ),
+            (
+                |v| v.set_read_only_persist(true, false).unwrap(),
+                (true, false, true, false),
+            ),
+            (
+                |v| v.location_disk_space_low.store(true, Ordering::Relaxed),
+                (true, false, false, true),
+            ),
+        ];
+        for (set, want) in cases {
+            let (service, _tmp) = make_local_service_with_volume("", None);
+            set(&service
+                .state
+                .store
+                .read()
+                .unwrap()
+                .find_volume(VolumeId(1))
+                .unwrap()
+                .1);
+            let s = service
+                .volume_status(Request::new(volume_server_pb::VolumeStatusRequest {
+                    volume_id: 1,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(
+                (
+                    s.is_read_only,
+                    s.no_write_or_delete,
+                    s.no_write_can_delete,
+                    s.disk_space_low
+                ),
+                want
+            );
+        }
     }
 
     /// The worker EC encode reads ExpireAtSec out of ReadVolumeFileStatus, so
