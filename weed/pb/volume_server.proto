@@ -316,6 +316,11 @@ message VolumeStatusResponse {
     uint64 volume_size = 2;
     uint64 file_count = 3;
     uint64 file_deleted_count = 4;
+    // why is_read_only is set, so a caller can restore the exact state after
+    // a temporary mark; a server that predates them leaves all three false
+    bool no_write_or_delete = 5;
+    bool no_write_can_delete = 6;
+    bool disk_space_low = 7;
 }
 
 message GetStateRequest {

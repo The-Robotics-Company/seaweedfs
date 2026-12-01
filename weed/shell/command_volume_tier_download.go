@@ -252,30 +252,26 @@ func downloadAndReplicateFromRemoteTier(grpcDialOption grpc.DialOption, writer i
 
 // freezeVolumeReplica blocks writes and deletes on one replica while it is
 // copied or replaced: a delete applied after VolumeCopy read the source index
-// would be lost on the replaced replica. restore brings back the writable mark,
-// or reloads the persisted state. It is also returned when the mark fails,
-// since the server may have applied it.
+// would be lost on the replaced replica. restore brings back the state read
+// before the mark. It is also returned when the mark fails, since the server
+// may have applied it.
 func freezeVolumeReplica(grpcDialOption grpc.DialOption, vid needle.VolumeId, server pb.ServerAddress) (restore func() error, err error) {
-	var wasWritable, statusRead bool
+	var status *volume_server_pb.VolumeStatusResponse
 	err = operation.WithVolumeServerClient(false, server, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
 		resp, statusErr := client.VolumeStatus(context.Background(), &volume_server_pb.VolumeStatusRequest{VolumeId: uint32(vid)})
 		if statusErr != nil {
 			return statusErr
 		}
-		wasWritable, statusRead = !resp.IsReadOnly, true
+		status = resp
 		_, markErr := client.VolumeMarkReadonly(context.Background(), &volume_server_pb.VolumeMarkReadonlyRequest{VolumeId: uint32(vid)})
 		return markErr
 	})
-	if !statusRead {
+	if status == nil {
 		return nil, err
 	}
 	restore = func() error {
 		err := operation.WithVolumeServerClient(false, server, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
-			if wasWritable {
-				_, markErr := client.VolumeMarkWritable(context.Background(), &volume_server_pb.VolumeMarkWritableRequest{VolumeId: uint32(vid)})
-				return markErr
-			}
-			return remountVolume(client, vid)
+			return restoreVolumeState(client, vid, status)
 		})
 		if err != nil {
 			return fmt.Errorf("restore volume %d state on %s: %w", vid, server, err)
@@ -283,6 +279,29 @@ func freezeVolumeReplica(grpcDialOption grpc.DialOption, vid needle.VolumeId, se
 		return nil
 	}
 	return
+}
+
+// restoreVolumeState undoes an unpersisted VolumeMarkReadonly applied over
+// status. The mark leaves the .vif untouched, so only the in-memory flags need
+// restoring.
+func restoreVolumeState(client volume_server_pb.VolumeServerClient, vid needle.VolumeId, status *volume_server_pb.VolumeStatusResponse) error {
+	switch {
+	case status.NoWriteOrDelete:
+		// the mark set what was already set
+		return nil
+	case status.NoWriteCanDelete:
+		_, err := client.VolumeMarkReadonly(context.Background(), &volume_server_pb.VolumeMarkReadonlyRequest{VolumeId: uint32(vid), CanDelete: true})
+		return err
+	case !status.IsReadOnly || status.DiskSpaceLow:
+		// low disk space is not a mark: the server keeps refusing writes until
+		// space is freed, though the master hears writable until the next
+		// heartbeat reports the volume read-only again
+		_, err := client.VolumeMarkWritable(context.Background(), &volume_server_pb.VolumeMarkWritableRequest{VolumeId: uint32(vid)})
+		return err
+	default:
+		// a server that predates the read-only reasons: reload the persisted state
+		return remountVolume(client, vid)
+	}
 }
 
 func remountVolume(client volume_server_pb.VolumeServerClient, vid needle.VolumeId) error {

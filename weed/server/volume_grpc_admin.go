@@ -499,7 +499,7 @@ func (vs *VolumeServer) VolumeStatus(ctx context.Context, req *volume_server_pb.
 	}
 
 	volumeSize, _, _ := v.DataBackend.GetStat()
-	resp.IsReadOnly = v.IsReadOnly()
+	resp.IsReadOnly, resp.NoWriteOrDelete, resp.NoWriteCanDelete, resp.DiskSpaceLow = v.ReadOnlyReasons()
 	resp.VolumeSize = uint64(volumeSize)
 	resp.FileCount = v.FileCount()
 	resp.FileDeletedCount = v.DeletedCount()

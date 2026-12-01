@@ -13008,6 +13008,84 @@ mod tests {
         );
     }
 
+    /// VolumeStatus reports these reasons, and the shell undoes a temporary
+    /// readonly mark from them. Each case starts from a fresh volume.
+    #[test]
+    fn test_read_only_reasons() {
+        let cases: [(&str, fn(&Volume), (bool, bool, bool, bool)); 5] = [
+            ("writable", |_| {}, (false, false, false, false)),
+            (
+                "readonly",
+                |v| v.set_read_only_persist(false, false).unwrap(),
+                (true, true, false, false),
+            ),
+            (
+                "readonly can delete",
+                |v| v.set_read_only_persist(true, false).unwrap(),
+                (true, false, true, false),
+            ),
+            (
+                "disk space low",
+                |v| v.location_disk_space_low.store(true, Ordering::Relaxed),
+                (true, false, false, true),
+            ),
+            // an unavailable volume refuses all I/O, so a restore must leave it alone
+            (
+                "io unavailable",
+                |v| v.mark_io_unavailable("bad index".to_string()),
+                (true, true, false, false),
+            ),
+        ];
+        for (name, set, want) in cases {
+            let tmp = TempDir::new().unwrap();
+            let v = make_test_volume(tmp.path().to_str().unwrap());
+            set(&v);
+            assert_eq!(v.read_only_reasons(), want, "{name}");
+        }
+    }
+
+    /// The shell freezes a replica with an unpersisted readonly mark and
+    /// restores a can-delete replica by marking it can-delete again, also
+    /// unpersisted. That brings back the reasons and leaves the persisted
+    /// can-delete .vif as it was.
+    #[test]
+    fn test_unpersisted_freeze_restores_persisted_can_delete() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        let mut n = Needle {
+            id: NeedleId(1),
+            cookie: Cookie(1),
+            data: b"payload".to_vec(),
+            data_size: 7,
+            ..Needle::default()
+        };
+        v.write_needle(&mut n, true, false).unwrap();
+        v.set_read_only_persist(true, true).unwrap();
+        let vif = std::fs::read(v.vif_path()).unwrap();
+
+        v.set_read_only_persist(false, false).unwrap();
+        assert!(v.read_only_reasons().1, "the freeze must block deletes");
+
+        v.set_read_only_persist(true, false).unwrap();
+        assert_eq!(v.read_only_reasons(), (true, false, true, false));
+        assert_eq!(
+            std::fs::read(v.vif_path()).unwrap(),
+            vif,
+            "freeze and restore must not rewrite the .vif"
+        );
+        let deleted = v
+            .delete_needle(
+                &mut Needle {
+                    id: NeedleId(1),
+                    cookie: Cookie(1),
+                    ..Needle::default()
+                },
+                false,
+            )
+            .unwrap();
+        assert!(deleted.0 > 0, "deletes must land again after the restore");
+    }
+
     // readOnlyCanDelete rejects writes, keeps accepting deletes, and survives
     // a restart.
     #[test]
