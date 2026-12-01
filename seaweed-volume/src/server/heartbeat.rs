@@ -1237,6 +1237,8 @@ fn collect_location_metadata(
                 tags: loc.tags.clone(),
                 r#type: loc.disk_type.to_string(),
                 max_volume_count: max_volume_count as i64,
+                disk_total_bytes: loc.disk_total_bytes.load(Ordering::Relaxed),
+                disk_free_bytes: loc.disk_free_bytes.load(Ordering::Relaxed),
             }
         })
         .collect();
@@ -1328,7 +1330,7 @@ fn build_heartbeat_with_ec_status(
         disk_max_by_id[disk_id] = effective_max_count;
         // Sum capacity per disk type; assumes one location per filesystem. Locations
         // sharing a mount over-report absolute bytes but not the used ratio the gate
-        // uses. Mirrors weed/storage/store.go.
+        // uses; DiskTag carries each location's own bytes. Mirrors weed/storage/store.go.
         *disk_total_bytes.entry(disk_type_str.clone()).or_insert(0) +=
             loc.disk_total_bytes.load(Ordering::Relaxed);
         *disk_free_bytes.entry(disk_type_str).or_insert(0) +=
@@ -2249,6 +2251,38 @@ mod tests {
             heartbeat.disk_free_bytes.contains_key(&disk_type),
             "expected a disk_free_bytes entry for the disk type"
         );
+    }
+
+    #[test]
+    fn test_build_heartbeat_reports_disk_bytes_per_disk() {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        for dir in &dirs {
+            let dir = dir.path().to_str().unwrap();
+            store
+                .add_location(
+                    dir,
+                    dir,
+                    8,
+                    DiskType::HardDrive,
+                    MinFreeSpace::Percent(1.0),
+                    Vec::new(),
+                )
+                .unwrap();
+        }
+        store.locations[0].disk_total_bytes.store(100, Ordering::Relaxed);
+        store.locations[0].disk_free_bytes.store(10, Ordering::Relaxed);
+        store.locations[1].disk_total_bytes.store(1000, Ordering::Relaxed);
+        store.locations[1].disk_free_bytes.store(900, Ordering::Relaxed);
+
+        let heartbeat = build_heartbeat(&test_config(), &mut store);
+
+        let bytes: Vec<(u64, u64)> = heartbeat
+            .disk_tags
+            .iter()
+            .map(|tag| (tag.disk_total_bytes, tag.disk_free_bytes))
+            .collect();
+        assert_eq!(bytes, vec![(100, 10), (1000, 900)]);
     }
 
     #[test]

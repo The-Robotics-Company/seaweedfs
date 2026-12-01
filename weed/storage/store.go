@@ -632,8 +632,7 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 		// filesystem; if several -dir on one mount share a disk type, its total and
 		// free are both counted once per location, so the used ratio the balance
 		// gate relies on stays correct, but absolute capacity is over-reported.
-		// Reporting per physical disk (mirroring max_volume_count_by_disk) is the
-		// exact fix.
+		// DiskTag carries each location's own bytes.
 		diskTotalBytes[string(location.DiskType)] += location.diskTotalBytes.Load()
 		diskFreeBytes[string(location.DiskType)] += location.diskFreeBytes.Load()
 		location.volumesLock.RLock()
@@ -750,12 +749,18 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 	}
 	var diskTags []*master_pb.DiskTag
 	for diskID, loc := range s.Locations {
-		diskTags = append(diskTags, &master_pb.DiskTag{
+		tag := &master_pb.DiskTag{
 			DiskId:         uint32(diskID),
 			Tags:           append([]string(nil), loc.Tags...),
 			Type:           string(loc.DiskType),
 			MaxVolumeCount: int64(diskMaxByID[diskID]),
-		})
+		}
+		// Like the per-type sums above, an unavailable disk reports no capacity.
+		if !loc.isDiskUnavailable.Load() {
+			tag.DiskTotalBytes = loc.diskTotalBytes.Load()
+			tag.DiskFreeBytes = loc.diskFreeBytes.Load()
+		}
+		diskTags = append(diskTags, tag)
 	}
 
 	for col, size := range collectionVolumeSize {

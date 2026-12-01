@@ -192,3 +192,29 @@ func TestCollectHeartbeatRespectsLowDiskSpace(t *testing.T) {
 		}
 	})
 }
+
+func TestCollectHeartbeatReportsDiskBytesPerDisk(t *testing.T) {
+	small, large, down := newTestLocation(10, false, 0), newTestLocation(10, false, 0), newTestLocation(10, false, 0)
+	small.diskTotalBytes.Store(100)
+	small.diskFreeBytes.Store(10)
+	large.diskTotalBytes.Store(1000)
+	large.diskFreeBytes.Store(900)
+	down.diskTotalBytes.Store(500)
+	down.diskFreeBytes.Store(500)
+	down.isDiskUnavailable.Store(true)
+	store := &Store{Locations: []*DiskLocation{small, large, down}}
+
+	hb := store.CollectHeartbeat()
+	if got := hb.DiskTotalBytes[string(small.DiskType)]; got != 1100 {
+		t.Errorf("per-type total = %d, want 1100", got)
+	}
+	want := [][2]uint64{{100, 10}, {1000, 900}, {0, 0}}
+	if len(hb.DiskTags) != len(want) {
+		t.Fatalf("got %d disk tags, want %d", len(hb.DiskTags), len(want))
+	}
+	for i, tag := range hb.DiskTags {
+		if got := [2]uint64{tag.DiskTotalBytes, tag.DiskFreeBytes}; got != want[i] {
+			t.Errorf("disk %d total/free = %v, want %v", tag.DiskId, got, want[i])
+		}
+	}
+}

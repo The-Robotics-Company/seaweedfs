@@ -336,3 +336,67 @@ func TestDiskInfoSplitByPhysicalDisk_emptyDiskReturnsSelf(t *testing.T) {
 		t.Errorf("empty disk should be passed through unchanged; got %v", got)
 	}
 }
+
+func TestDiskInfoSplitByPhysicalDisk_usesExactDiskBytes(t *testing.T) {
+	d := &DiskInfo{
+		Type:                 "hdd",
+		MaxVolumeCount:       20,
+		DiskTotalBytes:       1100,
+		DiskFreeBytes:        910,
+		VolumeInfos:          []*VolumeInformationMessage{{Id: 1, DiskId: 0}},
+		DiskTotalBytesByDisk: map[uint32]uint64{0: 100, 1: 1000},
+		DiskFreeBytesByDisk:  map[uint32]uint64{0: 10, 1: 900},
+	}
+
+	got := d.SplitByPhysicalDisk()
+	if len(got) != 2 {
+		t.Fatalf("want 2 disks including the empty one, got %d", len(got))
+	}
+	want := map[uint32][2]uint64{0: {100, 10}, 1: {1000, 900}}
+	for _, di := range got {
+		if b := [2]uint64{di.DiskTotalBytes, di.DiskFreeBytes}; b != want[di.DiskId] {
+			t.Errorf("disk %d total/free = %v, want %v", di.DiskId, b, want[di.DiskId])
+		}
+	}
+}
+
+func TestDiskInfoSplitByPhysicalDisk_splitsDiskBytesWithoutPerDiskValues(t *testing.T) {
+	d := &DiskInfo{
+		Type:           "hdd",
+		MaxVolumeCount: 20,
+		DiskTotalBytes: 1001,
+		DiskFreeBytes:  11,
+		VolumeInfos:    []*VolumeInformationMessage{{Id: 1, DiskId: 0}, {Id: 2, DiskId: 1}},
+	}
+
+	got := d.SplitByPhysicalDisk()
+	if len(got) != 2 {
+		t.Fatalf("want 2 disks, got %d", len(got))
+	}
+	want := [][2]uint64{{501, 6}, {500, 5}}
+	for i, di := range got {
+		if b := [2]uint64{di.DiskTotalBytes, di.DiskFreeBytes}; b != want[i] {
+			t.Errorf("disk %d total/free = %v, want %v", di.DiskId, b, want[i])
+		}
+	}
+}
+
+func TestDiskInfoSplitByPhysicalDisk_singleDiskUsesExactDiskBytes(t *testing.T) {
+	d := &DiskInfo{
+		Type:                 "hdd",
+		MaxVolumeCount:       10,
+		DiskTotalBytes:       2000,
+		DiskFreeBytes:        1800,
+		VolumeInfos:          []*VolumeInformationMessage{{Id: 1, DiskId: 0}},
+		DiskTotalBytesByDisk: map[uint32]uint64{0: 1000},
+		DiskFreeBytesByDisk:  map[uint32]uint64{0: 900},
+	}
+
+	got := d.SplitByPhysicalDisk()
+	if len(got) != 1 {
+		t.Fatalf("want 1 disk, got %d", len(got))
+	}
+	if b := [2]uint64{got[0].DiskTotalBytes, got[0].DiskFreeBytes}; b != [2]uint64{1000, 900} {
+		t.Errorf("total/free = %v, want [1000 900]", b)
+	}
+}

@@ -43,6 +43,8 @@ type diskMeta struct {
 	tags           []string
 	diskType       types.DiskType
 	maxVolumeCount int64
+	totalBytes     uint64
+	freeBytes      uint64
 }
 
 func NewDataNode(id string) *DataNode {
@@ -473,12 +475,14 @@ func (dn *DataNode) ToDataNodeInfo(filter VolumeFilter) *master_pb.DataNodeInfo 
 		if meta, found := metas[diskInfo.DiskId]; found {
 			diskInfo.Tags = append([]string(nil), meta.tags...)
 		}
-		// Max per physical disk of this type, empty and unavailable (max 0) ones
-		// included. Emit only when some disk reports capacity, so an older server
-		// sending all zeros leaves the map nil and falls back.
+		// Max and bytes per physical disk of this type, empty and unavailable (0)
+		// ones included. Emit each map only when some disk reports a value, so an
+		// older server sending all zeros leaves it nil and readers fall back.
 		diskType := types.ToDiskType(diskInfo.Type)
 		maxByDisk := make(map[uint32]int64)
-		anyCapacity := false
+		totalByDisk := make(map[uint32]uint64)
+		freeByDisk := make(map[uint32]uint64)
+		anyCapacity, anyBytes := false, false
 		for diskID, meta := range metas {
 			if meta.diskType != diskType {
 				continue
@@ -486,10 +490,19 @@ func (dn *DataNode) ToDataNodeInfo(filter VolumeFilter) *master_pb.DataNodeInfo 
 			if meta.maxVolumeCount > 0 {
 				anyCapacity = true
 			}
+			if meta.totalBytes > 0 {
+				anyBytes = true
+			}
 			maxByDisk[diskID] = meta.maxVolumeCount
+			totalByDisk[diskID] = meta.totalBytes
+			freeByDisk[diskID] = meta.freeBytes
 		}
 		if anyCapacity {
 			diskInfo.MaxVolumeCountByDisk = maxByDisk
+		}
+		if anyBytes {
+			diskInfo.DiskTotalBytesByDisk = totalByDisk
+			diskInfo.DiskFreeBytesByDisk = freeByDisk
 		}
 	}
 	return m
@@ -510,6 +523,8 @@ func (dn *DataNode) UpdateDiskTags(tags []*master_pb.DiskTag) {
 			tags:           append([]string(nil), tagInfo.Tags...),
 			diskType:       types.ToDiskType(tagInfo.Type),
 			maxVolumeCount: tagInfo.MaxVolumeCount,
+			totalBytes:     tagInfo.DiskTotalBytes,
+			freeBytes:      tagInfo.DiskFreeBytes,
 		}
 	}
 	dn.Lock()
