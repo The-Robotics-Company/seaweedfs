@@ -1,12 +1,23 @@
 package shell
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"io"
+	"net"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 )
@@ -39,7 +50,7 @@ func TestCollectVolumeTierUploadLocationsPrefersTieredReplica(t *testing.T) {
 		"n2": {Id: 1, Collection: "c", RemoteStorageName: "s3.default", RemoteStorageKey: "some-key"},
 		"n3": {Id: 1, Collection: "c"},
 	})
-	locations, _ := collectVolumeTierUploadLocations(topo, needle.VolumeId(1), "c", io.Discard)
+	locations := collectVolumeTierUploadLocations(topo, needle.VolumeId(1), "c", io.Discard)
 	if len(locations) != 3 {
 		t.Fatalf("want 3 locations, got %d", len(locations))
 	}
@@ -53,23 +64,8 @@ func TestCollectVolumeTierUploadLocationsFiltersCollection(t *testing.T) {
 		"n1": {Id: 1, Collection: "c"},
 		"n2": {Id: 1, Collection: "other"},
 	})
-	if locations, _ := collectVolumeTierUploadLocations(topo, needle.VolumeId(1), "c", io.Discard); len(locations) != 1 || locations[0].Url != "n1" {
+	if locations := collectVolumeTierUploadLocations(topo, needle.VolumeId(1), "c", io.Discard); len(locations) != 1 || locations[0].Url != "n1" {
 		t.Fatalf("want only n1, got %+v", locations)
-	}
-}
-
-// A failed upload must not reopen a replica that was read-only before it.
-func TestCollectVolumeTierUploadLocationsReportsReadOnly(t *testing.T) {
-	topo := tierUploadTopo(map[string]*master_pb.VolumeInformationMessage{
-		"n1": {Id: 1, Collection: "c"},
-		"n2": {Id: 1, Collection: "c", ReadOnly: true},
-	})
-	locations, readOnly := collectVolumeTierUploadLocations(topo, needle.VolumeId(1), "c", io.Discard)
-	if len(locations) != 2 {
-		t.Fatalf("want 2 locations, got %d", len(locations))
-	}
-	if readOnly["n1"] || !readOnly["n2"] {
-		t.Fatalf("want only n2 read-only, got %v", readOnly)
 	}
 }
 
@@ -155,5 +151,286 @@ func TestCollectVolumeIdsForTierUpload(t *testing.T) {
 		if !slices.Equal(got, tc.want) {
 			t.Errorf("dataCenter %q disk %v: got %v, want %v", tc.dataCenter, tc.disk, got, tc.want)
 		}
+	}
+}
+
+// tierUploadCluster serves one master and one fake volume server per node, so
+// volume.tier.upload runs end to end against them.
+type tierUploadCluster struct {
+	fakeDiscoveryServer
+	mu         sync.Mutex
+	nodes      []*master_pb.DataNodeInfo
+	readOnly   map[string]bool // node name -> replica read-only before the run
+	failMark   map[string]bool // node name -> VolumeMarkReadonly applies the mark, then fails
+	failUpload map[uint32]error
+	// tierOnFail makes a failed upload leave the source tiered, as when the
+	// stream breaks after the remote copy is attached
+	tierOnFail bool
+	tiered     map[string]bool // node name -> replica lists a remote file
+	// ReadVolumeFileStatus fails, always or once an upload ran
+	failStatus, failStatusAfterUpload bool
+	uploads                           []uint32
+	calls                             []string // "readonly n1", "writable n1", "unmount n2", ...
+}
+
+type tierUploadVolumeServer struct {
+	volume_server_pb.UnimplementedVolumeServerServer
+	cluster *tierUploadCluster
+	name    string
+}
+
+func (s *tierUploadVolumeServer) record(call string) {
+	s.cluster.mu.Lock()
+	defer s.cluster.mu.Unlock()
+	s.cluster.calls = append(s.cluster.calls, call+" "+s.name)
+}
+
+func (s *tierUploadVolumeServer) VolumeStatus(context.Context, *volume_server_pb.VolumeStatusRequest) (*volume_server_pb.VolumeStatusResponse, error) {
+	s.cluster.mu.Lock()
+	defer s.cluster.mu.Unlock()
+	return &volume_server_pb.VolumeStatusResponse{IsReadOnly: s.cluster.readOnly[s.name]}, nil
+}
+
+func (s *tierUploadVolumeServer) VolumeMarkReadonly(context.Context, *volume_server_pb.VolumeMarkReadonlyRequest) (*volume_server_pb.VolumeMarkReadonlyResponse, error) {
+	s.record("readonly")
+	if s.cluster.failMark[s.name] {
+		return nil, fmt.Errorf("master unreachable")
+	}
+	return &volume_server_pb.VolumeMarkReadonlyResponse{}, nil
+}
+
+func (s *tierUploadVolumeServer) VolumeMarkWritable(context.Context, *volume_server_pb.VolumeMarkWritableRequest) (*volume_server_pb.VolumeMarkWritableResponse, error) {
+	s.record("writable")
+	return &volume_server_pb.VolumeMarkWritableResponse{}, nil
+}
+
+func (s *tierUploadVolumeServer) VolumeUnmount(context.Context, *volume_server_pb.VolumeUnmountRequest) (*volume_server_pb.VolumeUnmountResponse, error) {
+	s.record("unmount")
+	return &volume_server_pb.VolumeUnmountResponse{}, nil
+}
+
+func (s *tierUploadVolumeServer) VolumeMount(context.Context, *volume_server_pb.VolumeMountRequest) (*volume_server_pb.VolumeMountResponse, error) {
+	s.record("mount")
+	return &volume_server_pb.VolumeMountResponse{}, nil
+}
+
+func (s *tierUploadVolumeServer) VolumeTierMoveDatToRemote(req *volume_server_pb.VolumeTierMoveDatToRemoteRequest, _ volume_server_pb.VolumeServer_VolumeTierMoveDatToRemoteServer) error {
+	c := s.cluster
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.uploads = append(c.uploads, req.VolumeId)
+	if err := c.failUpload[req.VolumeId]; err != nil {
+		c.tiered[s.name] = c.tierOnFail
+		return err
+	}
+	return nil
+}
+
+func (s *tierUploadVolumeServer) VolumeCopy(*volume_server_pb.VolumeCopyRequest, volume_server_pb.VolumeServer_VolumeCopyServer) error {
+	s.record("copy")
+	return nil
+}
+
+func (s *tierUploadVolumeServer) ReadVolumeFileStatus(context.Context, *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
+	s.cluster.mu.Lock()
+	defer s.cluster.mu.Unlock()
+	if s.cluster.failStatus || s.cluster.failStatusAfterUpload && len(s.cluster.uploads) > 0 {
+		return nil, fmt.Errorf("status unavailable")
+	}
+	info := &volume_server_pb.VolumeInfo{}
+	if s.cluster.tiered[s.name] {
+		info.Files = []*volume_server_pb.RemoteFile{{BackendType: "s3", BackendId: "default", Key: "key"}}
+	}
+	return &volume_server_pb.ReadVolumeFileStatusResponse{VolumeInfo: info}, nil
+}
+
+func (c *tierUploadCluster) GetMasterConfiguration(context.Context, *master_pb.GetMasterConfigurationRequest) (*master_pb.GetMasterConfigurationResponse, error) {
+	return &master_pb.GetMasterConfigurationResponse{StorageBackends: []*master_pb.StorageBackend{{Type: "s3", Id: "default"}}}, nil
+}
+
+func (c *tierUploadCluster) VolumeList(context.Context, *master_pb.VolumeListRequest) (*master_pb.VolumeListResponse, error) {
+	return &master_pb.VolumeListResponse{VolumeSizeLimitMb: 1, TopologyInfo: &master_pb.TopologyInfo{
+		DataCenterInfos: []*master_pb.DataCenterInfo{{RackInfos: []*master_pb.RackInfo{{DataNodeInfos: c.nodes}}}},
+	}}, nil
+}
+
+func serveTierUploadTest(t *testing.T, register func(*grpc.Server)) int {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := grpc.NewServer()
+	register(srv)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+	return lis.Addr().(*net.TCPAddr).Port
+}
+
+// newTierUploadCluster starts nodes n1, n2, ..., one per entry of volumes,
+// each holding full, quiet replicas of the given volumes.
+func newTierUploadCluster(t *testing.T, volumes ...[]*master_pb.VolumeInformationMessage) (*CommandEnv, *tierUploadCluster) {
+	t.Helper()
+	c := &tierUploadCluster{readOnly: make(map[string]bool), failMark: make(map[string]bool), tiered: make(map[string]bool), failUpload: make(map[uint32]error)}
+	for i, vols := range volumes {
+		name := fmt.Sprintf("n%d", i+1)
+		port := serveTierUploadTest(t, func(srv *grpc.Server) {
+			volume_server_pb.RegisterVolumeServerServer(srv, &tierUploadVolumeServer{cluster: c, name: name})
+		})
+		for _, v := range vols {
+			v.Size, v.ModifiedAtSecond = 1024*1024, 1
+		}
+		c.nodes = append(c.nodes, &master_pb.DataNodeInfo{
+			Id:        fmt.Sprintf("127.0.0.1:%d", port),
+			GrpcPort:  uint32(port),
+			DiskInfos: map[string]*master_pb.DiskInfo{"": {VolumeInfos: vols}},
+		})
+	}
+	port := serveTierUploadTest(t, func(srv *grpc.Server) { master_pb.RegisterSeaweedServer(srv, c) })
+	c.leader = fmt.Sprintf("127.0.0.1:0.%d", port)
+	commandEnv, cancel := discoveryEnv(c.leader, 10*time.Second)
+	t.Cleanup(cancel)
+	commandEnv.noLock = true
+	return commandEnv, c
+}
+
+func (c *tierUploadCluster) result() (uploads []uint32, calls []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.uploads), slices.Clone(c.calls)
+}
+
+var errUploadFailed = errors.New("backend unavailable")
+
+func twoReplicasOfVolume7() [][]*master_pb.VolumeInformationMessage {
+	return [][]*master_pb.VolumeInformationMessage{{{Id: 7, Collection: "c"}}, {{Id: 7, Collection: "c"}}}
+}
+
+func runTierUploadVolume7(t *testing.T, commandEnv *CommandEnv) error {
+	t.Helper()
+	return (&commandVolumeTierUpload{}).Do([]string{"-volumeId=7", "-collection=c", "-dest=s3.default"}, commandEnv, io.Discard)
+}
+
+// A failed upload puts every replica back as it was: a writable one is marked
+// writable again, a read-only one reloads its persisted state.
+func TestTierUploadRestoresReplicasAfterFailedUpload(t *testing.T) {
+	commandEnv, c := newTierUploadCluster(t, twoReplicasOfVolume7()...)
+	c.readOnly["n2"] = true
+	c.failUpload[7] = errUploadFailed
+	if err := runTierUploadVolume7(t, commandEnv); err == nil || !strings.Contains(err.Error(), "backend unavailable") {
+		t.Fatalf("want the upload error, got %v", err)
+	}
+	want := []string{"readonly n1", "readonly n2", "writable n1", "unmount n2", "mount n2"}
+	if _, calls := c.result(); !slices.Equal(calls, want) {
+		t.Fatalf("want %v, got %v", want, calls)
+	}
+}
+
+// A mark that fails may still have been applied, so the replica it was sent
+// to is restored along with the ones frozen before it.
+func TestTierUploadRestoresReplicasAfterFailedFreeze(t *testing.T) {
+	commandEnv, c := newTierUploadCluster(t, twoReplicasOfVolume7()...)
+	c.failMark["n2"] = true
+	if err := runTierUploadVolume7(t, commandEnv); err == nil || !strings.Contains(err.Error(), "master unreachable") {
+		t.Fatalf("want the mark error, got %v", err)
+	}
+	want := []string{"readonly n1", "readonly n2", "writable n1", "writable n2"}
+	if uploads, calls := c.result(); len(uploads) != 0 || !slices.Equal(calls, want) {
+		t.Fatalf("want no upload and calls %v, got uploads %v, calls %v", want, uploads, calls)
+	}
+}
+
+// A source that switched to the remote copy before the call failed keeps all
+// replicas frozen, so none takes a delete the others miss before a rerun.
+func TestTierUploadKeepsReplicasFrozenWhenSourceTiered(t *testing.T) {
+	commandEnv, c := newTierUploadCluster(t, twoReplicasOfVolume7()...)
+	c.failUpload[7] = errUploadFailed
+	c.tierOnFail = true
+	assertTierUploadLeavesReplicasFrozen(t, commandEnv, c, "replicas are left read-only")
+}
+
+// A replica frozen by an earlier run whose source was already tiered stays
+// frozen when this run fails to freeze another one. The source is found from
+// the replicas themselves, as the topology may not list it as tiered yet.
+func TestTierUploadKeepsReplicasFrozenWhenFreezeFailsOnTieredSource(t *testing.T) {
+	commandEnv, c := newTierUploadCluster(t, twoReplicasOfVolume7()...)
+	c.tiered["n2"] = true
+	c.failMark["n1"] = true
+	assertTierUploadLeavesReplicasFrozen(t, commandEnv, c, "rerun to finish")
+}
+
+// A broken stream says nothing about the server's copy, which may attach the
+// remote file after the source status was read, so every replica stays frozen.
+func TestTierUploadKeepsReplicasFrozenWhenStreamBreaks(t *testing.T) {
+	for _, code := range []codes.Code{codes.Unavailable, codes.Canceled, codes.DeadlineExceeded} {
+		t.Run(code.String(), func(t *testing.T) {
+			commandEnv, c := newTierUploadCluster(t, twoReplicasOfVolume7()...)
+			c.failUpload[7] = status.Error(code, "stream broken")
+			assertTierUploadLeavesReplicasFrozen(t, commandEnv, c, "rerun to finish")
+		})
+	}
+}
+
+// A source whose .vif names the remote copy while it still reads the local
+// .dat refuses every upload, so a rerun cannot help: the error names the fix.
+func TestTierUploadNamesRemountWhenRemoteCopyAlreadyRecorded(t *testing.T) {
+	commandEnv, c := newTierUploadCluster(t, twoReplicasOfVolume7()...)
+	c.tiered["n1"] = true
+	c.failUpload[7] = errors.New("destination s3.default already exists")
+	assertTierUploadLeavesReplicasFrozen(t, commandEnv, c, "volume.unmount and volume.mount")
+}
+
+// The replicas' status is read before any is frozen, so a failed read changes
+// nothing.
+func TestTierUploadStopsWhenReplicaStatusFails(t *testing.T) {
+	commandEnv, c := newTierUploadCluster(t, twoReplicasOfVolume7()...)
+	c.failStatus = true
+	if err := runTierUploadVolume7(t, commandEnv); err == nil || !strings.Contains(err.Error(), "status unavailable") {
+		t.Fatalf("want the status error, got %v", err)
+	}
+	if _, calls := c.result(); len(calls) != 0 {
+		t.Fatalf("want no replica touched, got %v", calls)
+	}
+}
+
+// A successful upload copies the source's metadata onto the other replica,
+// then lets the source take deletes as the copies do.
+func TestTierUploadCopiesMetadataToOtherReplicas(t *testing.T) {
+	commandEnv, c := newTierUploadCluster(t, twoReplicasOfVolume7()...)
+	if err := runTierUploadVolume7(t, commandEnv); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"readonly n1", "readonly n2", "copy n2", "readonly n1"}
+	if uploads, calls := c.result(); !slices.Equal(uploads, []uint32{7}) || !slices.Equal(calls, want) {
+		t.Fatalf("want upload of 7 and calls %v, got uploads %v, calls %v", want, uploads, calls)
+	}
+}
+
+// Without the source status the shell cannot tell whether the source still
+// reads its local copy, so it keeps every replica frozen.
+func TestTierUploadKeepsReplicasFrozenWhenSourceStatusFails(t *testing.T) {
+	commandEnv, c := newTierUploadCluster(t, twoReplicasOfVolume7()...)
+	c.failUpload[7] = errUploadFailed
+	c.failStatusAfterUpload = true
+	assertTierUploadLeavesReplicasFrozen(t, commandEnv, c, "status unavailable")
+}
+
+func assertTierUploadLeavesReplicasFrozen(t *testing.T, commandEnv *CommandEnv, c *tierUploadCluster, wantErr string) {
+	t.Helper()
+	if err := runTierUploadVolume7(t, commandEnv); err == nil || !strings.Contains(err.Error(), wantErr) {
+		t.Fatalf("want an error containing %q, got %v", wantErr, err)
+	}
+	if _, calls := c.result(); !slices.Equal(slices.Sorted(slices.Values(calls)), []string{"readonly n1", "readonly n2"}) {
+		t.Fatalf("want both replicas left frozen, got %v", calls)
+	}
+}
+
+func TestTierUploadRequiresDest(t *testing.T) {
+	commandEnv, c := newTierUploadCluster(t, twoReplicasOfVolume7()...)
+	if err := (&commandVolumeTierUpload{}).Do([]string{"-volumeId=7"}, commandEnv, io.Discard); err == nil || !strings.Contains(err.Error(), "-dest") {
+		t.Fatalf("want a -dest error, got %v", err)
+	}
+	if _, calls := c.result(); len(calls) > 0 {
+		t.Fatalf("want no replica touched, got %v", calls)
 	}
 }

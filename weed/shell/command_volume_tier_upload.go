@@ -9,14 +9,16 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
-	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -197,34 +199,79 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 		return fmt.Errorf("volume %d not found in collections matching %s", vid, collectionPattern)
 	}
 
-	existingLocations, readOnly := collectVolumeTierUploadLocations(topoInfo, vid, collection, writer)
+	existingLocations := collectVolumeTierUploadLocations(topoInfo, vid, collection, writer)
 
 	if len(existingLocations) == 0 {
 		return fmt.Errorf("volume %d has no replicas in collection %s", vid, collection)
 	}
 
-	// Deletes stay refused until the .idx reaches every replica: a tombstone
-	// appended to the source .dat during the copy fails the attach, and one
-	// landing after a replica's .idx copy is lost on that replica.
-	marked, err := markVolumeReplicasWritable(context.Background(), commandEnv.option.GrpcDialOption, vid, existingLocations, false, false)
+	// Ask every replica for its remote files before freezing any, as the
+	// topology can lag behind a recent tiering. A tiered replica goes first.
+	holders, err := readRemoteObjectHolders(context.Background(), commandEnv.option.GrpcDialOption, vid, existingLocations)
 	if err != nil {
-		// The failed replica may be half-marked: the volume server freezes
-		// it locally before its last master notification.
-		failed := existingLocations[len(marked)]
-		restoreTierUploadReplicasWritable(commandEnv, vid, existingLocations[:len(marked)+1], readOnly)
-		return fmt.Errorf("mark volume %d as readonly on %s: %v", vid, failed.Url, err)
+		return fmt.Errorf("read volume %d status: %v", vid, err)
+	}
+	isTiered := func(location wdclient.Location) bool { return len(holders.files[location.ServerAddress()]) > 0 }
+	if i := slices.IndexFunc(existingLocations, isTiered); i > 0 {
+		existingLocations[0], existingLocations[i] = existingLocations[i], existingLocations[0]
+	}
+	source := existingLocations[0]
+
+	// Freeze every replica, so none takes a write or delete the others miss
+	// while the .dat moves: a tombstone appended to the source .dat during the
+	// copy fails the attach, and one landing after a replica's .idx copy is
+	// lost on that replica. A failure thaws them, each back to the state it
+	// had, unless the source reads, or may yet read, the remote copy: then
+	// they stay frozen until a rerun re-copies the metadata below.
+	var restores []func() error
+	thaw := func(err error, restores []func() error) error {
+		for _, restore := range restores {
+			err = errors.Join(err, restore())
+		}
+		return err
+	}
+	keepFrozen := func(err error, next string) error {
+		if len(restores) == 0 {
+			return err
+		}
+		return errors.Join(err, fmt.Errorf("volume %d replicas are left read-only, a mark their volume servers drop on restart; %s", vid, next))
+	}
+	const rerun = "rerun to finish"
+	for _, location := range existingLocations {
+		restore, freezeErr := freezeVolumeReplica(commandEnv.option.GrpcDialOption, vid, location.ServerAddress())
+		if restore != nil {
+			restores = append(restores, restore)
+		}
+		if freezeErr != nil {
+			err = fmt.Errorf("mark volume %d readonly on %s: %v", vid, location.Url, freezeErr)
+			if isTiered(source) {
+				return keepFrozen(err, rerun)
+			}
+			return thaw(err, restores)
+		}
 	}
 
 	// copy the .dat file to remote tier
-	err = uploadDatToRemoteTier(commandEnv.option.GrpcDialOption, writer, vid, collection, existingLocations[0].ServerAddress(), dest, keepLocalDatFile, concurrency)
+	err = uploadDatToRemoteTier(commandEnv.option.GrpcDialOption, writer, vid, collection, source.ServerAddress(), dest, keepLocalDatFile, concurrency)
 	if err != nil {
-		// A stream that broke after the attach leaves the source serving the
-		// remote copy; keep the other replicas frozen so a rerun finishes
-		// from it instead of letting them take writes the copy lacks.
-		if !tierUploadSourceAttached(commandEnv, vid, existingLocations[0].ServerAddress()) {
-			restoreTierUploadReplicasWritable(commandEnv, vid, existingLocations, readOnly)
+		code, alreadyExists := status.Code(err), strings.Contains(err.Error(), fmt.Sprintf("destination %s already exists", dest))
+		err = fmt.Errorf("copy dat file for volume %d on %s to %s: %v", vid, source.Url, dest, err)
+		switch {
+		case code == codes.Unavailable || code == codes.Canceled || code == codes.DeadlineExceeded:
+			// the stream broke, not the copy: the server may still attach the remote copy
+			return keepFrozen(err, rerun)
+		case alreadyExists:
+			// the .vif names the remote copy, but the volume still reads its local .dat
+			return keepFrozen(err, fmt.Sprintf("remount volume %d on %s with volume.unmount and volume.mount, then rerun", vid, source.Url))
 		}
-		return fmt.Errorf("copy dat file for volume %d on %s to %s: %v", vid, existingLocations[0].Url, dest, err)
+		after, statusErr := readRemoteObjectHolders(context.Background(), commandEnv.option.GrpcDialOption, vid, existingLocations[:1])
+		if statusErr != nil {
+			return keepFrozen(errors.Join(err, fmt.Errorf("read volume %d status on %s: %v", vid, source.Url, statusErr)), rerun)
+		}
+		if len(after.files[source.ServerAddress()]) > 0 {
+			return keepFrozen(err, rerun)
+		}
+		return thaw(err, restores)
 	}
 
 	if keepLocalDatFile {
@@ -242,9 +289,8 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 		if err != nil {
 			// The source replica is now backed by the remote object and must
 			// stay read-only. This replica and the ones after it still hold
-			// complete local copies, so reopen them for writes.
-			restoreTierUploadReplicasWritable(commandEnv, vid, existingLocations[i:], readOnly)
-			return fmt.Errorf("replicate volume %d from %s to %s: %v", vid, existingLocations[0].Url, location.Url, err)
+			// complete local copies, so give them back their prior state.
+			return thaw(fmt.Errorf("replicate volume %d from %s to %s: %v", vid, existingLocations[0].Url, location.Url, err), restores[i:])
 		}
 	}
 
@@ -262,50 +308,11 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 	return nil
 }
 
-// restoreTierUploadReplicasWritable reopens the replicas a failed upload
-// froze, skipping those already read-only before it: VolumeMarkWritable would
-// clear their persisted mark. Each attempt is bounded and failures are logged
-// so the upload error reaches the caller.
-func restoreTierUploadReplicasWritable(commandEnv *CommandEnv, volumeId needle.VolumeId, locations []wdclient.Location, readOnly map[string]bool) {
-	for _, location := range locations {
-		if readOnly[location.Url] {
-			continue
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		if markErr := markVolumeState(ctx, commandEnv.option.GrpcDialOption, volumeId, location.ServerAddress(), true, false, false); markErr != nil {
-			glog.Errorf("mark volume %d as writable on %s: %v", volumeId, location.Url, markErr)
-		}
-		cancel()
-	}
-}
-
-// tierUploadSourceAttached reports whether the source already serves the
-// volume from a remote copy. An unanswered check counts as attached.
-func tierUploadSourceAttached(commandEnv *CommandEnv, volumeId needle.VolumeId, source pb.ServerAddress) bool {
-	attached := true
-	err := operation.WithVolumeServerClient(false, source, commandEnv.option.GrpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		resp, err := client.ReadVolumeFileStatus(ctx, &volume_server_pb.ReadVolumeFileStatusRequest{VolumeId: uint32(volumeId)})
-		if err != nil {
-			return err
-		}
-		attached = len(resp.GetVolumeInfo().GetFiles()) > 0
-		return nil
-	})
-	if err != nil {
-		glog.Errorf("check volume %d remote copy on %s: %v", volumeId, source, err)
-	}
-	return attached
-}
-
 // collectVolumeTierUploadLocations lists the replica locations of a volume,
 // putting an already-tiered replica first so a rerun after a partial failure
-// reuses its remote object instead of uploading a second copy. readOnly holds
-// the replicas already read-only before the upload.
-func collectVolumeTierUploadLocations(topoInfo *master_pb.TopologyInfo, vid needle.VolumeId, collection string, writer io.Writer) (locations []wdclient.Location, readOnly map[string]bool) {
+// reuses its remote object instead of uploading a second copy.
+func collectVolumeTierUploadLocations(topoInfo *master_pb.TopologyInfo, vid needle.VolumeId, collection string, writer io.Writer) []wdclient.Location {
 	var tiered, local []wdclient.Location
-	readOnly = make(map[string]bool)
 	eachDataNode(topoInfo, func(dc DataCenterId, rack RackId, dn *master_pb.DataNodeInfo) {
 		for _, disk := range dn.DiskInfos {
 			for _, vi := range disk.VolumeInfos {
@@ -317,9 +324,6 @@ func collectVolumeTierUploadLocations(topoInfo *master_pb.TopologyInfo, vid need
 						GrpcPort:   int(dn.GrpcPort),
 						DataCenter: string(dc),
 					}
-					if vi.ReadOnly {
-						readOnly[loc.Url] = true
-					}
 					if vi.RemoteStorageName != "" {
 						tiered = append(tiered, loc)
 					} else {
@@ -329,7 +333,7 @@ func collectVolumeTierUploadLocations(topoInfo *master_pb.TopologyInfo, vid need
 			}
 		}
 	})
-	return append(tiered, local...), readOnly
+	return append(tiered, local...)
 }
 
 // tierUploadDiskType maps the -disk flag to the batch selector's disk filter.
