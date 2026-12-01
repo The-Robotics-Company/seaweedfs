@@ -414,6 +414,31 @@ impl Store {
             },
             replace_vid,
         )?;
+        self.charge_reservation(loc_idx, need);
+        Some(loc_idx)
+    }
+
+    /// Mirrors Go's Store.ReserveReplicaLocation.
+    pub fn reserve_replica_location<F>(&self, vid: VolumeId, need: u64, pred: F) -> Option<usize>
+    where
+        F: Fn(&DiskLocation) -> bool,
+    {
+        let loc_idx = self
+            .locations
+            .iter()
+            .position(|loc| !loc.read_only_mount && pred(loc) && loc.find_volume(vid).is_some())?;
+        let loc = &self.locations[loc_idx];
+        let (_, free) = (self.disk_stats_of)(&loc.directory);
+        if free <= loc.reserved_space.load(Ordering::Relaxed) + need {
+            return None;
+        }
+        self.charge_reservation(loc_idx, need);
+        Some(loc_idx)
+    }
+
+    /// Adds need to the location's pending reservations and rebases its
+    /// cached free space on live disk stats.
+    fn charge_reservation(&self, loc_idx: usize, need: u64) {
         let loc = &self.locations[loc_idx];
         let (all, free) = (self.disk_stats_of)(&loc.directory);
         loc.reserved_space.fetch_add(need, Ordering::Relaxed);
@@ -423,7 +448,6 @@ impl Store {
                 .saturating_sub(loc.reserved_space.load(Ordering::Relaxed)),
             Ordering::Relaxed,
         );
-        Some(loc_idx)
     }
 
     /// Mirrors Go's Store.ReleaseFreeLocation: returns space
@@ -2426,6 +2450,47 @@ mod tests {
             10 * MIB
         );
         assert_eq!(store.reserve_free_location(need, pred, None), None);
+    }
+
+    // Mirrors Go's TestReserveReplicaLocationTakesReplicaDiskBelowFloor.
+    #[test]
+    fn test_reserve_replica_location_takes_replica_disk_below_floor() {
+        let _g = FAKE_DISK_LOCK.lock().unwrap();
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let floor = 1000 * MIB;
+        let need = MIB;
+        let mut store = headroom_store(dir, floor + 10 * MIB, floor);
+        store
+            .add_volume(VolumeId(1), DiskType::HardDrive, &VolumeSpec::default())
+            .unwrap();
+        FAKE_FREE.store(floor - 10 * MIB, Ordering::Relaxed);
+        store.locations[0]
+            .is_disk_space_low
+            .store(true, Ordering::Relaxed);
+
+        let hdd = |loc: &DiskLocation| loc.disk_type == DiskType::HardDrive;
+        let ssd = |loc: &DiskLocation| loc.disk_type == DiskType::Ssd;
+        let any = |_: &DiskLocation| true;
+        assert_eq!(
+            store.reserve_free_location(need, hdd, Some(VolumeId(1))),
+            None
+        );
+        assert_eq!(store.reserve_replica_location(VolumeId(2), need, hdd), None);
+        assert_eq!(store.reserve_replica_location(VolumeId(1), need, ssd), None);
+        assert_eq!(
+            store.reserve_replica_location(VolumeId(1), need, any),
+            Some(0)
+        );
+        assert_eq!(
+            store.locations[0].reserved_space.load(Ordering::Relaxed),
+            need
+        );
+
+        // A full disk has no bytes for even the index.
+        store.release_free_location(0, need);
+        FAKE_FREE.store(need, Ordering::Relaxed);
+        assert_eq!(store.reserve_replica_location(VolumeId(1), need, any), None);
     }
 
     // Mirrors Go's TestReserveFreeLocationRechecksLiveDisk: the cached free
