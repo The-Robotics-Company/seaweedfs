@@ -132,13 +132,19 @@ func (c *commandVolumeTierUpload) Do(args []string, commandEnv *CommandEnv, writ
 	if err != nil {
 		return err
 	}
+	slices.Sort(volumeIds)
 	fmt.Printf("tier upload volumes: %v\n", volumeIds)
+	// keep going: one failed volume must not block the rest
+	failed := 0
 	for _, vid := range volumeIds {
 		if err = doVolumeTierUpload(commandEnv, writer, *collection, vid, *dest, *keepLocalDatFile, *concurrency); err != nil {
-			return err
+			fmt.Fprintf(writer, "tier upload volume %d: %v\n", vid, err)
+			failed++
 		}
 	}
-
+	if failed > 0 {
+		return fmt.Errorf("tier upload failed for %d of %d volumes", failed, len(volumeIds))
+	}
 	return nil
 }
 
