@@ -2,11 +2,13 @@ package shell
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -14,6 +16,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -105,6 +109,9 @@ func (c *commandVolumeTierUpload) Do(args []string, commandEnv *CommandEnv, writ
 	if err = validateTierConcurrency(*concurrency); err != nil {
 		return err
 	}
+	if *dest == "" {
+		return fmt.Errorf("-dest is required")
+	}
 
 	if err = commandEnv.confirmIsLocked(args); err != nil {
 		return
@@ -180,15 +187,71 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 		return fmt.Errorf("volume %d has no replicas in collection %s", vid, collection)
 	}
 
-	_, err = markVolumeReplicasWritable(context.Background(), commandEnv.option.GrpcDialOption, vid, existingLocations, false, false)
+	// Ask every replica for its remote files before freezing any, as the
+	// topology can lag behind a recent tiering. A tiered replica goes first.
+	holders, err := readRemoteObjectHolders(context.Background(), commandEnv.option.GrpcDialOption, vid, existingLocations)
 	if err != nil {
-		return fmt.Errorf("mark volume %d as readonly on %s: %v", vid, existingLocations[0].Url, err)
+		return fmt.Errorf("read volume %d status: %v", vid, err)
+	}
+	isTiered := func(location wdclient.Location) bool { return len(holders.files[location.ServerAddress()]) > 0 }
+	if i := slices.IndexFunc(existingLocations, isTiered); i > 0 {
+		existingLocations[0], existingLocations[i] = existingLocations[i], existingLocations[0]
+	}
+	source := existingLocations[0]
+
+	// Freeze every replica, so none takes a write or delete the others miss
+	// while the .dat moves. A failure thaws them, unless the source reads, or
+	// may yet read, the remote copy: then they stay frozen until a rerun
+	// re-copies the metadata below.
+	var restores []func() error
+	thaw := func(err error) error {
+		for _, restore := range restores {
+			err = errors.Join(err, restore())
+		}
+		return err
+	}
+	keepFrozen := func(err error, next string) error {
+		if len(restores) == 0 {
+			return err
+		}
+		return errors.Join(err, fmt.Errorf("volume %d replicas are left read-only, a mark their volume servers drop on restart; %s", vid, next))
+	}
+	const rerun = "rerun to finish"
+	for _, location := range existingLocations {
+		restore, freezeErr := freezeVolumeReplica(commandEnv.option.GrpcDialOption, vid, location.ServerAddress())
+		if restore != nil {
+			restores = append(restores, restore)
+		}
+		if freezeErr != nil {
+			err = fmt.Errorf("mark volume %d readonly on %s: %v", vid, location.Url, freezeErr)
+			if isTiered(source) {
+				return keepFrozen(err, rerun)
+			}
+			return thaw(err)
+		}
 	}
 
 	// copy the .dat file to remote tier
-	err = uploadDatToRemoteTier(commandEnv.option.GrpcDialOption, writer, vid, collection, existingLocations[0].ServerAddress(), dest, keepLocalDatFile, concurrency)
+	err = uploadDatToRemoteTier(commandEnv.option.GrpcDialOption, writer, vid, collection, source.ServerAddress(), dest, keepLocalDatFile, concurrency)
 	if err != nil {
-		return fmt.Errorf("copy dat file for volume %d on %s to %s: %v", vid, existingLocations[0].Url, dest, err)
+		code, alreadyExists := status.Code(err), strings.Contains(err.Error(), fmt.Sprintf("destination %s already exists", dest))
+		err = fmt.Errorf("copy dat file for volume %d on %s to %s: %v", vid, source.Url, dest, err)
+		switch {
+		case code == codes.Unavailable || code == codes.Canceled || code == codes.DeadlineExceeded:
+			// the stream broke, not the copy: the server may still attach the remote copy
+			return keepFrozen(err, rerun)
+		case alreadyExists:
+			// the .vif names the remote copy, but the volume still reads its local .dat
+			return keepFrozen(err, fmt.Sprintf("remount volume %d on %s with volume.unmount and volume.mount, then rerun", vid, source.Url))
+		}
+		after, statusErr := readRemoteObjectHolders(context.Background(), commandEnv.option.GrpcDialOption, vid, existingLocations[:1])
+		if statusErr != nil {
+			return keepFrozen(errors.Join(err, fmt.Errorf("read volume %d status on %s: %v", vid, source.Url, statusErr)), rerun)
+		}
+		if len(after.files[source.ServerAddress()]) > 0 {
+			return keepFrozen(err, rerun)
+		}
+		return thaw(err)
 	}
 
 	if keepLocalDatFile {

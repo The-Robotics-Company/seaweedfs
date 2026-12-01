@@ -190,11 +190,11 @@ func downloadAndReplicateFromRemoteTier(grpcDialOption grpc.DialOption, writer i
 		}
 	}
 
-	restore, err := freezeTierDownloadSource(grpcDialOption, vid, source)
+	restore, err := freezeVolumeReplica(grpcDialOption, vid, source)
 	if restore != nil {
 		defer func() {
 			if restoreErr := restore(); restoreErr != nil {
-				err = errors.Join(err, fmt.Errorf("restore volume %d state on %s: %w", vid, source, restoreErr))
+				err = errors.Join(err, restoreErr)
 			}
 		}()
 	}
@@ -250,13 +250,14 @@ func downloadAndReplicateFromRemoteTier(grpcDialOption grpc.DialOption, writer i
 	}
 }
 
-// freezeTierDownloadSource blocks deletes on the copy source: a delete applied
-// after VolumeCopy read the source index would be lost on the replaced replica.
-// restore brings back the writable mark, or reloads the persisted state. It is
-// also returned when the mark fails, since the server may have applied it.
-func freezeTierDownloadSource(grpcDialOption grpc.DialOption, vid needle.VolumeId, source pb.ServerAddress) (restore func() error, err error) {
+// freezeVolumeReplica blocks writes and deletes on one replica while it is
+// copied or replaced: a delete applied after VolumeCopy read the source index
+// would be lost on the replaced replica. restore brings back the writable mark,
+// or reloads the persisted state. It is also returned when the mark fails,
+// since the server may have applied it.
+func freezeVolumeReplica(grpcDialOption grpc.DialOption, vid needle.VolumeId, server pb.ServerAddress) (restore func() error, err error) {
 	var wasWritable, statusRead bool
-	err = operation.WithVolumeServerClient(false, source, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+	err = operation.WithVolumeServerClient(false, server, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
 		resp, statusErr := client.VolumeStatus(context.Background(), &volume_server_pb.VolumeStatusRequest{VolumeId: uint32(vid)})
 		if statusErr != nil {
 			return statusErr
@@ -269,13 +270,17 @@ func freezeTierDownloadSource(grpcDialOption grpc.DialOption, vid needle.VolumeI
 		return nil, err
 	}
 	restore = func() error {
-		return operation.WithVolumeServerClient(false, source, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+		err := operation.WithVolumeServerClient(false, server, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
 			if wasWritable {
 				_, markErr := client.VolumeMarkWritable(context.Background(), &volume_server_pb.VolumeMarkWritableRequest{VolumeId: uint32(vid)})
 				return markErr
 			}
 			return remountVolume(client, vid)
 		})
+		if err != nil {
+			return fmt.Errorf("restore volume %d state on %s: %w", vid, server, err)
+		}
+		return nil
 	}
 	return
 }
