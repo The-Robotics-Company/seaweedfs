@@ -3327,7 +3327,7 @@ impl Volume {
         Ok(Some(offset))
     }
 
-    fn check_writable(&self) -> Result<(), VolumeError> {
+    pub(crate) fn check_writable(&self) -> Result<(), VolumeError> {
         if self.is_closed() {
             return Err(VolumeError::NotFound);
         }
