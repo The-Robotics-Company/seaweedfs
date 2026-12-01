@@ -361,3 +361,43 @@ func TestCommitFreeLocationSettlesAsBytesLand(t *testing.T) {
 		t.Fatalf("AvailableSpace after second pick = %d MiB; want 10", got/testMiB)
 	}
 }
+
+// A tiered volume replaces the local replica on its own disk even below the
+// floor, where ReserveFreeLocation refuses, as long as the disk has the bytes.
+// A disk without the replica, of another type, or out of bytes gets nothing.
+func TestReserveReplicaLocationTakesReplicaDiskBelowFloor(t *testing.T) {
+	const floor = 1000 * testMiB
+	const need = 1 * testMiB
+	s, loc, disk := newHeadroomStore(t, floor+10*testMiB, floor)
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	if err := s.addVolume(1, "", NeedleMapInMemory, rp, needle.EMPTY_TTL, 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+		t.Fatalf("add volume: %v", err)
+	}
+	disk.free = floor - 10*testMiB
+	loc.isDiskSpaceLow.Store(true)
+	hdd := func(location *DiskLocation) bool { return location.DiskType == types.HardDriveType }
+	ssd := func(location *DiskLocation) bool { return location.DiskType == types.SsdType }
+
+	if pick := s.ReserveFreeLocation(need, hdd, 1); pick != nil {
+		t.Fatalf("ReserveFreeLocation below the floor = %v; want nil", pick)
+	}
+	if pick := s.ReserveReplicaLocation(2, need, hdd); pick != nil {
+		t.Fatalf("pick for a volume the disk does not hold = %v; want nil", pick)
+	}
+	if pick := s.ReserveReplicaLocation(1, need, ssd); pick != nil {
+		t.Fatalf("pick for another disk type = %v; want nil", pick)
+	}
+	if pick := s.ReserveReplicaLocation(1, need, nil); pick != loc {
+		t.Fatalf("pick = %v; want the replica's location", pick)
+	}
+	if got := loc.ReservedSpace.Load(); got != need {
+		t.Fatalf("ReservedSpace = %d; want %d", got, need)
+	}
+
+	// A full disk has no bytes for even the index.
+	s.ReleaseFreeLocation(loc, need)
+	disk.free = need
+	if pick := s.ReserveReplicaLocation(1, need, nil); pick != nil {
+		t.Fatalf("pick on a full disk = %v; want nil", pick)
+	}
+}

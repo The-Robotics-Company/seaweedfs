@@ -6849,14 +6849,29 @@ impl VolumeGrpcService {
         // semantics; the slot of the replica being replaced counts as free.
         let ((data_base, idx_base, selected_disk_type), loc_idx) = {
             let mut store = self.state.store.write().unwrap();
-            let Some(loc_idx) = store.reserve_free_location(
-                needed_space,
-                |loc| {
-                    loc.disk_type == requested_disk_type
-                        && loc.available_space.load(Ordering::Relaxed) > needed_space
-                },
-                Some(vid),
-            ) else {
+            let Some(loc_idx) = store
+                .reserve_free_location(
+                    needed_space,
+                    |loc| {
+                        loc.disk_type == requested_disk_type
+                            && loc.available_space.load(Ordering::Relaxed) > needed_space
+                    },
+                    Some(vid),
+                )
+                .or_else(|| {
+                    // A replica's disk below the floor still takes the tiered
+                    // volume replacing it: only the .idx/.vif land, then the
+                    // swap frees the local .dat. Without a requested disk
+                    // type, any disk holding the replica qualifies.
+                    has_remote_dat
+                        .then(|| {
+                            store.reserve_replica_location(vid, needed_space, |loc| {
+                                req.disk_type.is_empty() || loc.disk_type == requested_disk_type
+                            })
+                        })
+                        .flatten()
+                })
+            else {
                 return Err(Status::internal(format!(
                     "no space left {}",
                     requested_disk_type.readable_string()
@@ -12153,6 +12168,42 @@ mod tests {
             .expect("the existing replica must still be mounted");
         assert_eq!(vol.file_count(), 1, "the existing replica must be intact");
         assert!(std::path::Path::new(&dest_dat).exists());
+    }
+
+    // volume.tier.upload copies the tiered replica's .idx and .vif onto the
+    // other replicas. Their disks are typically below -volume.minFreeSpace,
+    // which is why the volume is tiered, so the copy must land on the
+    // replica's own disk and free its local .dat rather than fail for space.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_volume_copy_lands_tiered_index_on_full_disk() {
+        let (source_service, _source_tmp, s3_shutdown, _, _, _) =
+            make_remote_only_service("copy_full_disk");
+        let (port, _shutdown) = serve_source(source_service).await;
+
+        // available_space stays 0 without check_disk_space, so no disk has room.
+        let (dest_service, dest_tmp) = make_local_service_with_volume("", None);
+        dest_service.state.store.read().unwrap().locations[0]
+            .is_disk_space_low
+            .store(true, Ordering::Relaxed);
+        let dest_dat = format!("{}/1.dat", dest_tmp.path().to_str().unwrap());
+
+        let result = run_volume_copy(&dest_service, port).await;
+        let _ = s3_shutdown.send(());
+        global_s3_tier_registry()
+            .write()
+            .unwrap()
+            .remove("s3.copy_full_disk");
+        result.expect("a tiered volume's index must land on its full replica disk");
+
+        let store = dest_service.state.store.read().unwrap();
+        let (_, vol) = store
+            .find_volume(VolumeId(1))
+            .expect("the replica must be mounted");
+        assert!(
+            vol.has_remote_file(),
+            "the replica must be the tiered volume"
+        );
+        assert!(!std::path::Path::new(&dest_dat).exists());
     }
 
     // Replacing a replica on a disk whose only slot it occupies must succeed:

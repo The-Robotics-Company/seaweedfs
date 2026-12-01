@@ -170,6 +170,19 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 			return location.DiskType == types.ToDiskType(diskType) &&
 				location.AvailableSpace.Load() > neededSpace
 		}, needle.VolumeId(req.VolumeId))
+		if location == nil && hasRemoteDatFile {
+			// A replica's disk below the floor still takes the tiered volume
+			// replacing it: only the .idx/.vif land, then the swap frees the
+			// local .dat. Without a requested disk type, any disk holding the
+			// replica qualifies.
+			var requestedType func(location *storage.DiskLocation) bool
+			if req.DiskType != "" {
+				requestedType = func(location *storage.DiskLocation) bool {
+					return location.DiskType == types.ToDiskType(req.DiskType)
+				}
+			}
+			location = vs.store.ReserveReplicaLocation(needle.VolumeId(req.VolumeId), neededSpace, requestedType)
+		}
 		if location == nil {
 			return fmt.Errorf("%s %s", util.ErrVolumeNoSpaceLeft, types.ToDiskType(diskType).ReadableString())
 		}

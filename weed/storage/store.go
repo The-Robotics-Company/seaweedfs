@@ -388,6 +388,37 @@ func (s *Store) ReserveFreeLocation(need uint64, filterFn func(location *DiskLoc
 	if location == nil {
 		return nil
 	}
+	chargeReservation(location, need)
+	return location
+}
+
+// ReserveReplicaLocation charges need against the location holding vid. It
+// skips ReserveFreeLocation's -volume.minFreeSpace floor and checks only that
+// the disk has the bytes: it is for replacing that replica with a
+// remote-tiered volume, which is below the floor but needs only .idx/.vif
+// bytes, and the swap then frees the local .dat.
+func (s *Store) ReserveReplicaLocation(vid needle.VolumeId, need uint64, filterFn func(location *DiskLocation) bool) *DiskLocation {
+	s.volumeCreateLock.Lock()
+	defer s.volumeCreateLock.Unlock()
+	for _, location := range s.Locations {
+		if location.readOnlyMount || (filterFn != nil && !filterFn(location)) {
+			continue
+		}
+		if _, found := location.FindVolume(vid); !found {
+			continue
+		}
+		if diskStatusOf(location.Directory).Free <= location.ReservedSpace.Load()+need {
+			return nil
+		}
+		chargeReservation(location, need)
+		return location
+	}
+	return nil
+}
+
+// chargeReservation adds need to the location's pending reservations and
+// rebases its cached free space on live disk stats.
+func chargeReservation(location *DiskLocation, need uint64) {
 	status := diskStatusOf(location.Directory)
 	location.ReservedSpace.Add(need)
 	if available := location.MinFreeSpace.AvailableSpace(status.Free, status.All); available > location.ReservedSpace.Load() {
@@ -395,7 +426,6 @@ func (s *Store) ReserveFreeLocation(need uint64, filterFn func(location *DiskLoc
 	} else {
 		location.AvailableSpace.Store(0)
 	}
-	return location
 }
 
 // ReleaseFreeLocation returns space ReserveFreeLocation charged when the copy

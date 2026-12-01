@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
+	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -46,12 +47,17 @@ func (s *volumeCopyStatusServer) CopyFile(req *volume_server_pb.CopyFileRequest,
 
 func newVolumeCopyTestStore(t *testing.T, dir string) *storage.Store {
 	t.Helper()
+	return newVolumeCopyTestStoreOn(t, dir, types.HardDriveType, util.MinFreeSpace{})
+}
+
+func newVolumeCopyTestStoreOn(t *testing.T, dir string, diskType types.DiskType, minFreeSpace util.MinFreeSpace) *storage.Store {
+	t.Helper()
 	store := storage.NewStore(
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		"127.0.0.1", 0, 0, "", "test-store",
-		[]string{dir}, []int32{10}, []util.MinFreeSpace{{}},
+		[]string{dir}, []int32{10}, []util.MinFreeSpace{minFreeSpace},
 		dir, storage.NeedleMapInMemory,
-		[]types.DiskType{types.HardDriveType}, [][]string{nil},
+		[]types.DiskType{diskType}, [][]string{nil},
 		0, stats.DefaultDiskIOProbeConfig(),
 	)
 	store.Locations[0].AvailableSpace.Store(^uint64(0))
@@ -287,4 +293,134 @@ func TestCopyTailHandlersRejectUntrustedSources(t *testing.T) {
 			t.Errorf("VolumeTailReceiver accepted source %q", source)
 		}
 	}
+}
+
+// fullDiskCopy describes a VolumeCopy of volume 46 onto a server whose only
+// disk holds a replica of it and sits below -volume.minFreeSpace, as when
+// volume.tier.upload copies the tiered replica's .idx and .vif to the others.
+type fullDiskCopy struct {
+	tiered         bool
+	replicaType    types.DiskType
+	requestType    string
+	failStatusCall int32
+}
+
+func runFullDiskCopy(t *testing.T, c fullDiskCopy) (err error, targetStore *storage.Store, localDat string) {
+	t.Helper()
+	const vid = needle.VolumeId(46)
+	sourceDir := t.TempDir()
+	if c.tiered {
+		b := &tierTestBackend{root: t.TempDir()}
+		backend.BackendStorages[tierTestBackendName] = b
+		t.Cleanup(func() { delete(backend.BackendStorages, tierTestBackendName) })
+		tierUpVolumeOnDisk(t, sourceDir, vid, b)
+	}
+	sourceStore := newVolumeCopyTestStore(t, sourceDir)
+	if !c.tiered {
+		if err := sourceStore.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0,
+			needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+			t.Fatalf("add source volume: %v", err)
+		}
+	}
+	source := &volumeCopyStatusServer{
+		delegate:       &VolumeServer{store: sourceStore},
+		failStatusCall: c.failStatusCall,
+		statusErr:      errors.New("source volume status unavailable"),
+	}
+	port := serveGrpc(t, func(server *grpc.Server) {
+		volume_server_pb.RegisterVolumeServerServer(server, source)
+	})
+
+	replicaType := types.HardDriveType
+	if c.replicaType != "" {
+		replicaType = c.replicaType
+	}
+	// Lay the replica down first, then load it into a store whose floor is
+	// above any real disk, so its only disk counts as full.
+	targetDir := t.TempDir()
+	seed := newVolumeCopyTestStoreOn(t, targetDir, replicaType, util.MinFreeSpace{})
+	if err := seed.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0,
+		needle.GetCurrentVersion(), 0, replicaType, 0); err != nil {
+		t.Fatalf("add target volume: %v", err)
+	}
+	localDat = seed.GetVolume(vid).FileName(".dat")
+	if err := seed.UnmountVolume(vid); err != nil {
+		t.Fatalf("unmount seeded replica: %v", err)
+	}
+	targetStore = newVolumeCopyTestStoreOn(t, targetDir, replicaType, util.MinFreeSpace{Type: util.AsBytes, Bytes: 1 << 62})
+	if targetStore.GetVolume(vid) == nil {
+		t.Fatal("target store did not load the replica")
+	}
+	targetStore.Locations[0].AvailableSpace.Store(0)
+
+	target := &VolumeServer{
+		store:                         targetStore,
+		grpcDialOption:                grpc.WithTransportCredentials(insecure.NewCredentials()),
+		AllowUntrustedRemoteEndpoints: true,
+	}
+	err = target.VolumeCopy(&volume_server_pb.VolumeCopyRequest{
+		VolumeId:       uint32(vid),
+		SourceDataNode: fmt.Sprintf("127.0.0.1:%d.%d", port-10000, port),
+		DiskType:       c.requestType,
+	}, &fakeVolumeCopyStream{})
+	return err, targetStore, localDat
+}
+
+// requireLocalReplica fails unless the replica on the full disk is untouched.
+func requireLocalReplica(t *testing.T, targetStore *storage.Store, localDat string) {
+	t.Helper()
+	if v := targetStore.GetVolume(46); v == nil || v.HasRemoteFile() {
+		t.Fatal("the local replica was not kept")
+	}
+	if _, err := os.Stat(localDat); err != nil {
+		t.Fatalf("the replica's local .dat is gone: %v", err)
+	}
+	if reserved := targetStore.Locations[0].ReservedSpace.Load(); reserved != 0 {
+		t.Fatalf("ReservedSpace = %d after a refused copy; want 0", reserved)
+	}
+}
+
+func TestVolumeCopyLandsTieredVolumeOnFullReplicaDisk(t *testing.T) {
+	for name, replicaType := range map[string]types.DiskType{"same disk type": "", "other disk type": types.SsdType} {
+		t.Run(name, func(t *testing.T) {
+			err, targetStore, localDat := runFullDiskCopy(t, fullDiskCopy{tiered: true, replicaType: replicaType})
+			if err != nil {
+				t.Fatalf("VolumeCopy of a tiered volume onto its full replica disk: %v", err)
+			}
+			if v := targetStore.GetVolume(46); v == nil || !v.HasRemoteFile() {
+				t.Fatal("replica was not replaced by the tiered volume")
+			}
+			if _, err := os.Stat(localDat); !os.IsNotExist(err) {
+				t.Fatalf("replica's local .dat still on the full disk: %v", err)
+			}
+		})
+	}
+}
+
+// A copy that brings a .dat needs free room above the floor, replica or not.
+func TestVolumeCopyRefusesLocalVolumeOnFullReplicaDisk(t *testing.T) {
+	err, targetStore, localDat := runFullDiskCopy(t, fullDiskCopy{})
+	if err == nil || !strings.Contains(err.Error(), "no space left") {
+		t.Fatalf("VolumeCopy error = %v; want no space left", err)
+	}
+	requireLocalReplica(t, targetStore, localDat)
+}
+
+// A requested disk type still binds the replica's disk.
+func TestVolumeCopyKeepsRequestedDiskTypeOnFullReplicaDisk(t *testing.T) {
+	err, targetStore, localDat := runFullDiskCopy(t, fullDiskCopy{tiered: true, replicaType: types.SsdType, requestType: "hdd"})
+	if err == nil || !strings.Contains(err.Error(), "no space left") {
+		t.Fatalf("VolumeCopy error = %v; want no space left", err)
+	}
+	requireLocalReplica(t, targetStore, localDat)
+}
+
+// A tiered copy that fails after staging on the full disk leaves the replica
+// and gives back its reservation.
+func TestVolumeCopyKeepsReplicaWhenTieredCopyFailsOnFullDisk(t *testing.T) {
+	err, targetStore, localDat := runFullDiskCopy(t, fullDiskCopy{tiered: true, failStatusCall: 2})
+	if err == nil {
+		t.Fatal("VolumeCopy succeeded although the source failed mid-copy")
+	}
+	requireLocalReplica(t, targetStore, localDat)
 }
