@@ -204,6 +204,10 @@ func buildSeaweedFileSystem(option *MountOptions, p fileSystemParams) *mount.WFS
 	if option.readerCacheSizeMB != nil {
 		readerCacheSizeMB = *option.readerCacheSizeMB
 	}
+	var storageFullWait time.Duration
+	if option.storageFullWait != nil {
+		storageFullWait = *option.storageFullWait
+	}
 	return mount.NewSeaweedFileSystem(&mount.Option{
 		MountDirectory:              p.dir,
 		FilerAddresses:              p.filerAddresses,
@@ -245,6 +249,7 @@ func buildSeaweedFileSystem(option *MountOptions, p fileSystemParams) *mount.WFS
 		DirIdleEvictSec:             *option.dirIdleEvictSec,
 		EnableDistributedLock:       option.distributedLock != nil && *option.distributedLock,
 		WritebackCache:              option.writebackCache != nil && *option.writebackCache,
+		StorageFullWait:             storageFullWait,
 		EagerFilerCreate:            p.eagerFilerCreate,
 		PosixDirNlink:               option.posixDirNlink != nil && *option.posixDirNlink,
 		AccessReport:                option.accessReport != nil && *option.accessReport,

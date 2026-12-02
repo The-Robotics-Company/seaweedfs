@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -81,6 +82,22 @@ func newUploadTestPages(t *testing.T, writeback bool, save *flakySave) *ChunkedD
 
 var errVolumeRefused = fmt.Errorf("upload data: %w", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED})
 
+// assignFailure is how a master's refusal reaches the mount: the filer puts
+// the master's error into its AssignVolume response.
+func assignFailure(masterErr string) error {
+	return fmt.Errorf("upload data: assign volume failure count:1 path:\"/dir/f\": %w",
+		filer_pb.AssignVolumeResponseError(&filer_pb.AssignVolumeResponse{Error: "assign volume: " + masterErr}))
+}
+
+const growOption = `{"collection":"","replication":"000","ttl":"","diskType":"","preallocate":0,"dataCenter":"","rack":"","dataNode":"","memoryMapMaxSizeMb":0}`
+
+var (
+	// Every disk is full, so the master cannot grow a volume.
+	errStorageFull = assignFailure("rpc error: code = Unknown desc = No writable volumes available for collection: replication:000 ttl: and no free volumes left for " + growOption)
+	// The master is still trying to grow one.
+	errGrowthInProgress = assignFailure("rpc error: code = ResourceExhausted desc = no writable volumes for " + growOption + ", volume growth in progress")
+)
+
 // filerProxyOutage is what a filer proxy sends when it cannot reach the
 // volume server: a 500 with an empty body.
 func filerProxyOutage(t *testing.T) error {
@@ -128,7 +145,6 @@ func TestChunkedDirtyPagesWritebackRetriesTransientUploadError(t *testing.T) {
 }
 
 func TestChunkedDirtyPagesUploadErrorWithoutRetry(t *testing.T) {
-	permanent := errors.New("upload data: assign volume failure: no writable volumes")
 	readOnly := fmt.Errorf("upload data: assign volume failure path:\"/unavailable/f\": %w",
 		filer_pb.AssignVolumeResponseError(&filer_pb.AssignVolumeResponse{
 			Error:     "assign volume: read only: /unavailable",
@@ -142,7 +158,8 @@ func TestChunkedDirtyPagesUploadErrorWithoutRetry(t *testing.T) {
 		wantErr   error
 	}{
 		{name: "sync mode reports the outage to close", err: errVolumeRefused},
-		{name: "writeback permanent error", writeback: true, err: permanent},
+		{name: "sync mode storage full", err: errStorageFull},
+		{name: "writeback storage full", writeback: true, err: errStorageFull},
 		{name: "writeback read-only path", writeback: true, err: readOnly},
 		{name: "writeback pages discarded mid-upload", writeback: true, err: errVolumeRefused,
 			discard: func(pages *ChunkedDirtyPages) { pages.Destroy() }},
@@ -171,6 +188,155 @@ func TestChunkedDirtyPagesUploadErrorWithoutRetry(t *testing.T) {
 				t.Fatalf("LastError = %v, want %v", err, wantErr)
 			}
 		})
+	}
+}
+
+// With -storageFullWait a full cluster holds the chunk, in either mode, and
+// the same bytes go out once a volume is writable again.
+func TestChunkedDirtyPagesStorageFullWaitRetries(t *testing.T) {
+	tests := []struct {
+		name      string
+		writeback bool
+		err       error
+	}{
+		{name: "sync mode", err: errStorageFull},
+		{name: "writeback", writeback: true, err: errStorageFull},
+		{name: "writeback growth in progress", writeback: true, err: errGrowthInProgress},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			save := &flakySave{failures: []error{tt.err, tt.err}}
+			pages := newUploadTestPages(t, tt.writeback, save)
+			wfs := pages.fh.wfs
+			wfs.option.StorageFullWait = time.Minute
+
+			pages.saveChunkedFileIntervalToStorage(util.NewBytesReader([]byte("hello")), 0, 5, 1, func() {})
+
+			if err := pages.LastError(); err != nil {
+				t.Fatalf("LastError = %v, want the retried upload to succeed", err)
+			}
+			if save.calls != 3 || save.bodies[1] != "hello" || save.bodies[2] != "hello" {
+				t.Fatalf("uploads = %d with bodies %q, want three uploads of the same bytes", save.calls, save.bodies)
+			}
+			if chunks := pages.fh.GetEntry().GetChunks(); len(chunks) != 1 || chunks[0].Size != 5 {
+				t.Fatalf("entry chunks = %v, want the retried chunk", chunks)
+			}
+			var next time.Time
+			if !wfs.waitForStorage(time.Now().Add(2*time.Minute), &next) {
+				t.Fatal("the successful upload did not end the outage")
+			}
+		})
+	}
+}
+
+func TestChunkedDirtyPagesStorageFullWaitEnds(t *testing.T) {
+	outlasted := func(pages *ChunkedDirtyPages, call int) {
+		var earlier time.Time
+		pages.fh.wfs.waitForStorage(time.Now().Add(-2*time.Minute), &earlier)
+	}
+	tests := []struct {
+		name      string
+		writeback bool
+		wait      time.Duration
+		err       error
+		onCall    func(pages *ChunkedDirtyPages, call int)
+		wantCalls int
+		wantErr   error
+	}{
+		{name: "outage already outlasted the wait", wait: time.Minute, err: errStorageFull,
+			onCall: outlasted, wantCalls: 1, wantErr: errStorageFull},
+		// Growth in progress is also a transient error, which a writeback
+		// handle would otherwise retry without bound.
+		{name: "writeback growth in progress outlasted the wait", writeback: true, wait: time.Minute, err: errGrowthInProgress,
+			onCall: outlasted, wantCalls: 1, wantErr: errGrowthInProgress},
+		{name: "uploads elsewhere do not extend the chunk's wait", wait: 1500 * time.Millisecond, err: errStorageFull,
+			onCall: func(pages *ChunkedDirtyPages, call int) {
+				pages.fh.wfs.storageAvailable()
+				if call == 5 { // bound the test when the wait never ends
+					pages.Destroy()
+				}
+			},
+			wantCalls: 3, wantErr: errStorageFull},
+		{name: "pages discarded during the wait", wait: time.Minute, err: errStorageFull,
+			onCall: func(pages *ChunkedDirtyPages, call int) {
+				time.AfterFunc(100*time.Millisecond, pages.Destroy)
+			},
+			wantCalls: 1, wantErr: errDirtyPagesDiscarded},
+		{name: "other errors fail at once", wait: time.Minute, err: errVolumeRefused,
+			wantCalls: 1, wantErr: errVolumeRefused},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			save := &flakySave{failures: []error{tt.err, tt.err, tt.err, tt.err, tt.err}}
+			pages := newUploadTestPages(t, tt.writeback, save)
+			pages.fh.wfs.option.StorageFullWait = tt.wait
+			if tt.onCall != nil {
+				save.onCall = func() { tt.onCall(pages, save.calls) }
+			}
+
+			pages.saveChunkedFileIntervalToStorage(util.NewBytesReader([]byte("hello")), 0, 5, 1, func() {})
+
+			if save.calls != tt.wantCalls {
+				t.Fatalf("uploads = %d, want %d", save.calls, tt.wantCalls)
+			}
+			err := pages.LastError()
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("LastError = %v, want %v", err, tt.wantErr)
+			}
+			if isStorageFullError(tt.wantErr) && writeErrorToFuseStatus(err) != fuse.Status(syscall.ENOSPC) {
+				t.Fatalf("status = %v, want ENOSPC", writeErrorToFuseStatus(err))
+			}
+		})
+	}
+}
+
+func TestWaitForStorage(t *testing.T) {
+	wfs := &WFS{option: &Option{StorageFullWait: time.Minute}}
+	t0 := time.Now()
+	var first, later time.Time
+	if !wfs.waitForStorage(t0, &first) {
+		t.Fatal("the first storage-full failure did not wait")
+	}
+	if !wfs.waitForStorage(t0.Add(59*time.Second), &later) {
+		t.Fatal("a chunk failing later in the outage did not wait")
+	}
+	if wfs.waitForStorage(t0.Add(time.Minute), &later) {
+		t.Fatal("a chunk waited past the mount-wide wait")
+	}
+	wfs.storageAvailable()
+	if wfs.waitForStorage(t0.Add(61*time.Second), &first) {
+		t.Fatal("an upload elsewhere extended a chunk's wait")
+	}
+	if !wfs.waitForStorage(t0.Add(61*time.Second), &later) {
+		t.Fatal("an upload elsewhere did not restart the mount-wide wait")
+	}
+}
+
+// An upload succeeding while another chunk fails must not end that chunk's
+// wait: the clock it reads restarts instead of reading as unset.
+func TestWaitForStorageConcurrentRecovery(t *testing.T) {
+	wfs := &WFS{option: &Option{StorageFullWait: time.Minute}}
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				wfs.storageAvailable()
+				var chunkFullSince time.Time
+				wfs.waitForStorage(time.Now(), &chunkFullSince)
+			}
+		}
+	}()
+	for range 100000 {
+		var chunkFullSince time.Time
+		if !wfs.waitForStorage(time.Now(), &chunkFullSince) {
+			t.Fatal("a concurrent successful upload ended a fresh chunk's wait")
+		}
 	}
 }
 

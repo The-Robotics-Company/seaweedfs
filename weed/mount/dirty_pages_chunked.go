@@ -6,6 +6,7 @@ import (
 	"io"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -116,17 +117,30 @@ func (pages *ChunkedDirtyPages) saveChunkedFileIntervalToStorage(reader io.Reade
 	fileFullPath := pages.fh.FullPath()
 	fileName := fileFullPath.Name()
 	save := pages.saveDataAsChunk(fileFullPath)
+	wfs := pages.fh.wfs
+	retryName := "upload"
+	if wfs.option.WritebackCache {
+		retryName = "writeback upload"
+	}
 	var chunk *filer_pb.FileChunk
-	err := util.RetryUntil("writeback upload "+string(fileFullPath), func() (err error) {
+	var chunkFullSince time.Time
+	err := util.RetryUntil(retryName+" "+string(fileFullPath), func() (err error) {
 		if pages.destroyed.Load() {
 			return errDirtyPagesDiscarded
 		}
 		chunk, err = save(reader, fileName, offset, modifiedTsNs, uint64(size))
 		return err
 	}, func(err error) bool {
-		// close() already returned for a writeback handle, so nothing would
-		// see the error and the buffered data is the only copy left.
-		if !pages.fh.wfs.option.WritebackCache || !isRetryableUploadError(err) || pages.destroyed.Load() {
+		if wfs.option.StorageFullWait > 0 && isStorageFullError(err) {
+			// A handle that already lost a chunk cannot flush cleanly,
+			// however long this one waits.
+			if pages.destroyed.Load() || pages.LastError() != nil || !wfs.waitForStorage(time.Now(), &chunkFullSince) {
+				return false
+			}
+		} else if !wfs.option.WritebackCache || !isRetryableUploadError(err) || pages.destroyed.Load() {
+			// Other failures retry only for a writeback handle: close()
+			// already returned, so nothing would see the error and the
+			// buffered data is the only copy left.
 			return false
 		}
 		seeker, ok := reader.(io.Seeker)
@@ -136,7 +150,7 @@ func (pages *ChunkedDirtyPages) saveChunkedFileIntervalToStorage(reader io.Reade
 		if _, seekErr := seeker.Seek(0, io.SeekStart); seekErr != nil {
 			return false
 		}
-		glog.Warningf("%v writeback upload [%d,%d) failed, keeping the data and retrying: %v", fileFullPath, offset, offset+size, err)
+		glog.Warningf("%v %s [%d,%d) failed, keeping the data and retrying: %v", fileFullPath, retryName, offset, offset+size, err)
 		return true
 	})
 	if err != nil {
@@ -144,6 +158,7 @@ func (pages *ChunkedDirtyPages) saveChunkedFileIntervalToStorage(reader io.Reade
 		pages.setLastError(err)
 		return
 	}
+	wfs.storageAvailable()
 	// Truncation or newer content replaced these pages while they uploaded.
 	pages.attachLock.Lock()
 	defer pages.attachLock.Unlock()
@@ -164,6 +179,35 @@ func isRetryableUploadError(err error) bool {
 		return false
 	}
 	return util.IsTransientError(err) || operation.ShouldReassignUpload(err)
+}
+
+// waitForStorage reports whether a chunk upload that failed at now for lack
+// of a writable volume should be retried. chunkFullSince is when this chunk
+// first failed so, and is set on its first call. A chunk retries for up to
+// -storageFullWait from then, but no longer than -storageFullWait into the
+// mount-wide outage, which starts at the first such failure on the mount and
+// ends at the next successful upload: after a long outage, queued chunks
+// fail with ENOSPC at once until the cluster has room again.
+func (wfs *WFS) waitForStorage(now time.Time, chunkFullSince *time.Time) bool {
+	if chunkFullSince.IsZero() {
+		*chunkFullSince = now
+	}
+	since := now.UnixNano()
+	// A successful upload can end the outage between these two calls.
+	if !wfs.storageFullSince.CompareAndSwap(0, since) {
+		if s := wfs.storageFullSince.Load(); s != 0 {
+			since = s
+		}
+	}
+	wait := wfs.option.StorageFullWait
+	return now.Sub(*chunkFullSince) < wait && now.UnixNano()-since < int64(wait)
+}
+
+// storageAvailable ends the outage that waitForStorage measures.
+func (wfs *WFS) storageAvailable() {
+	if wfs.option.StorageFullWait > 0 && wfs.storageFullSince.Load() != 0 {
+		wfs.storageFullSince.Store(0)
+	}
 }
 
 func (pages *ChunkedDirtyPages) Destroy() {
