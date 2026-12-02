@@ -73,6 +73,7 @@ type MountOptions struct {
 
 	// FUSE performance options
 	writebackCache          *bool
+	storageFullWait         *time.Duration
 	asyncDio                *bool
 	cacheSymlink            *bool
 	fuseMaxBackground       *int
@@ -165,6 +166,7 @@ func init() {
 
 	// FUSE performance options
 	mountOptions.writebackCache = cmdMount.Flag.Bool("writebackCache", false, "enable FUSE writeback cache for improved write performance (at risk of data loss on crash)")
+	mountOptions.storageFullWait = cmdMount.Flag.Duration("storageFullWait", 0, "keep retrying chunk uploads, blocking writers, for up to about this long while the cluster has no writable volume, then fail with ENOSPC; 0 fails at once")
 	mountOptions.asyncDio = cmdMount.Flag.Bool("asyncDio", false, "enable async direct I/O for better concurrency")
 	mountOptions.cacheSymlink = cmdMount.Flag.Bool("cacheSymlink", false, "enable symlink caching to reduce metadata lookups")
 	mountOptions.fuseMaxBackground = cmdMount.Flag.Int("fuse.maxBackground", 128, "FUSE max_background: maximum in-flight asynchronous requests the kernel will queue. Heavy upload workloads may benefit from higher values (e.g. 2048). Equivalent to writing /sys/fs/fuse/connections/<id>/max_background. If -fuse.congestionThreshold is 0, the kernel derives it as 3/4 of this value.")

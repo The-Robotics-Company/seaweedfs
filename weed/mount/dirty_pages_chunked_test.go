@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -81,6 +82,28 @@ func newUploadTestPages(t *testing.T, writeback bool, save *flakySave) *ChunkedD
 
 var errVolumeRefused = fmt.Errorf("upload data: %w", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED})
 
+// assignFailure is how a master's refusal reaches the mount: the filer puts
+// the master's error into its AssignVolume response.
+func assignFailure(masterErr string) error {
+	return fmt.Errorf("upload data: assign volume failure count:1 path:\"/dir/f\": %w",
+		filer_pb.AssignVolumeResponseError(&filer_pb.AssignVolumeResponse{Error: "assign volume: " + masterErr}))
+}
+
+const growOption = `{"collection":"","replication":"000","ttl":"","diskType":"","preallocate":0,"dataCenter":"","rack":"","dataNode":"","memoryMapMaxSizeMb":0}`
+
+var (
+	// Every disk is full, so the master cannot grow a volume.
+	errStorageFull = assignFailure("rpc error: code = Unknown desc = No writable volumes available for collection: replication:000 ttl: and no free volumes left for " + growOption)
+	// The master is still trying to grow one.
+	errGrowthInProgress = assignFailure("rpc error: code = ResourceExhausted desc = no writable volumes for " + growOption + ", volume growth in progress")
+	// A read-only verdict whose path happens to read as storage full.
+	errReadOnlyStorageFullPath = fmt.Errorf("upload data: assign volume failure path:\"/no writable volumes/f\": %w",
+		filer_pb.AssignVolumeResponseError(&filer_pb.AssignVolumeResponse{
+			Error:     "assign volume: read only: /no writable volumes",
+			ErrorCode: filer_pb.FilerError_READ_ONLY,
+		}))
+)
+
 // filerProxyOutage is what a filer proxy sends when it cannot reach the
 // volume server: a 500 with an empty body.
 func filerProxyOutage(t *testing.T) error {
@@ -128,7 +151,6 @@ func TestChunkedDirtyPagesWritebackRetriesTransientUploadError(t *testing.T) {
 }
 
 func TestChunkedDirtyPagesUploadErrorWithoutRetry(t *testing.T) {
-	permanent := errors.New("upload data: assign volume failure: no writable volumes")
 	readOnly := fmt.Errorf("upload data: assign volume failure path:\"/unavailable/f\": %w",
 		filer_pb.AssignVolumeResponseError(&filer_pb.AssignVolumeResponse{
 			Error:     "assign volume: read only: /unavailable",
@@ -142,7 +164,8 @@ func TestChunkedDirtyPagesUploadErrorWithoutRetry(t *testing.T) {
 		wantErr   error
 	}{
 		{name: "sync mode reports the outage to close", err: errVolumeRefused},
-		{name: "writeback permanent error", writeback: true, err: permanent},
+		{name: "sync mode storage full", err: errStorageFull},
+		{name: "writeback storage full", writeback: true, err: errStorageFull},
 		{name: "writeback read-only path", writeback: true, err: readOnly},
 		{name: "writeback pages discarded mid-upload", writeback: true, err: errVolumeRefused,
 			discard: func(pages *ChunkedDirtyPages) { pages.Destroy() }},
@@ -169,6 +192,122 @@ func TestChunkedDirtyPagesUploadErrorWithoutRetry(t *testing.T) {
 			}
 			if err := pages.LastError(); !errors.Is(err, wantErr) {
 				t.Fatalf("LastError = %v, want %v", err, wantErr)
+			}
+		})
+	}
+}
+
+// With -storageFullWait a full cluster holds the chunk, in either mode, and
+// the same bytes go out once a volume is writable again.
+func TestChunkedDirtyPagesStorageFullWaitRetries(t *testing.T) {
+	tests := []struct {
+		name      string
+		writeback bool
+		wait      time.Duration
+		err       error
+	}{
+		{name: "sync mode", wait: time.Minute, err: errStorageFull},
+		{name: "writeback", writeback: true, wait: time.Minute, err: errStorageFull},
+		// Growth in progress is also a transient error, which a writeback
+		// handle retries without bound; the wait never takes that away.
+		{name: "writeback growth in progress past the wait", writeback: true, wait: time.Nanosecond, err: errGrowthInProgress},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			save := &flakySave{failures: []error{tt.err, tt.err}}
+			pages := newUploadTestPages(t, tt.writeback, save)
+			pages.fh.wfs.option.StorageFullWait = tt.wait
+
+			pages.saveChunkedFileIntervalToStorage(util.NewBytesReader([]byte("hello")), 0, 5, 1, func() {})
+
+			if err := pages.LastError(); err != nil {
+				t.Fatalf("LastError = %v, want the retried upload to succeed", err)
+			}
+			if save.calls != 3 || save.bodies[1] != "hello" || save.bodies[2] != "hello" {
+				t.Fatalf("uploads = %d with bodies %q, want three uploads of the same bytes", save.calls, save.bodies)
+			}
+			if chunks := pages.fh.GetEntry().GetChunks(); len(chunks) != 1 || chunks[0].Size != 5 {
+				t.Fatalf("entry chunks = %v, want the retried chunk", chunks)
+			}
+		})
+	}
+}
+
+func TestChunkedDirtyPagesStorageFullWaitEnds(t *testing.T) {
+	handleFailed := errors.New("another chunk of the handle failed")
+	tests := []struct {
+		name      string
+		wait      time.Duration
+		err       error
+		onCall    func(pages *ChunkedDirtyPages)
+		wantCalls int
+		wantErr   error
+	}{
+		// The first failure starts the wait, the second, a backoff later,
+		// finds it over.
+		{name: "wait used up", wait: time.Nanosecond, err: errStorageFull,
+			wantCalls: 2, wantErr: errStorageFull},
+		{name: "handle already failed", wait: time.Minute, err: errStorageFull,
+			onCall:    func(pages *ChunkedDirtyPages) { pages.setLastError(handleFailed) },
+			wantCalls: 1, wantErr: handleFailed},
+		{name: "pages discarded during the wait", wait: time.Minute, err: errStorageFull,
+			onCall:    func(pages *ChunkedDirtyPages) { time.AfterFunc(100*time.Millisecond, pages.Destroy) },
+			wantCalls: 1, wantErr: errDirtyPagesDiscarded},
+		{name: "other errors fail at once", wait: time.Minute, err: errVolumeRefused,
+			wantCalls: 1, wantErr: errVolumeRefused},
+		{name: "read-only path naming no writable volumes", wait: time.Minute, err: errReadOnlyStorageFullPath,
+			wantCalls: 1, wantErr: filer_pb.ErrReadOnly},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			save := &flakySave{failures: []error{tt.err, tt.err}}
+			pages := newUploadTestPages(t, false, save)
+			pages.fh.wfs.option.StorageFullWait = tt.wait
+			if tt.onCall != nil {
+				save.onCall = func() { tt.onCall(pages) }
+			}
+
+			pages.saveChunkedFileIntervalToStorage(util.NewBytesReader([]byte("hello")), 0, 5, 1, func() {})
+
+			if save.calls != tt.wantCalls {
+				t.Fatalf("uploads = %d, want %d", save.calls, tt.wantCalls)
+			}
+			err := pages.LastError()
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("LastError = %v, want %v", err, tt.wantErr)
+			}
+			if tt.wantErr == errStorageFull && writeErrorToFuseStatus(err) != fuse.Status(syscall.ENOSPC) {
+				t.Fatalf("status = %v, want ENOSPC", writeErrorToFuseStatus(err))
+			}
+		})
+	}
+}
+
+func TestWaitForStorage(t *testing.T) {
+	t0 := time.Now()
+	for _, tt := range []struct {
+		name string
+		wait time.Duration
+		err  error
+		at   []time.Duration // failures of one chunk, after t0
+		want []bool
+	}{
+		{name: "disabled", err: errStorageFull, at: []time.Duration{0}, want: []bool{false}},
+		{name: "storage full", wait: time.Minute, err: errStorageFull,
+			at: []time.Duration{time.Hour, time.Hour + 59*time.Second, time.Hour + time.Minute}, want: []bool{true, true, false}},
+		{name: "growth in progress", wait: time.Minute, err: errGrowthInProgress, at: []time.Duration{0}, want: []bool{true}},
+		{name: "other error", wait: time.Minute, err: errVolumeRefused, at: []time.Duration{0}, want: []bool{false}},
+		{name: "filer verdict", wait: time.Minute, err: errReadOnlyStorageFullPath, at: []time.Duration{0}, want: []bool{false}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			wfs := &WFS{option: &Option{StorageFullWait: tt.wait}}
+			var chunkFullSince time.Time
+			for i, at := range tt.at {
+				if got := wfs.waitForStorage(tt.err, t0.Add(at), &chunkFullSince); got != tt.want[i] {
+					t.Fatalf("failure at t0+%v: waitForStorage = %v, want %v", at, got, tt.want[i])
+				}
 			}
 		})
 	}

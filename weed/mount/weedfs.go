@@ -117,6 +117,11 @@ type Option struct {
 	// When true, Flush() returns immediately and data upload + metadata flush happen in background.
 	WritebackCache bool
 
+	// StorageFullWait is how long chunk uploads keep retrying, blocking
+	// writers, while the cluster has no writable volume, before the write
+	// fails with ENOSPC. 0 fails at once.
+	StorageFullWait time.Duration
+
 	// EagerFilerCreate persists a created file's entry at create time instead
 	// of deferring it to flush. Deferring is only safe when the flush runs
 	// before the application's close returns; a platform that cannot

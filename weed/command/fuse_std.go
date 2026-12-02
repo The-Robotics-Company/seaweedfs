@@ -255,6 +255,13 @@ func runFuse(cmd *Command, args []string) bool {
 				fmt.Fprintf(os.Stderr, "failed to parse 'writebackCache' value %q: %v\n", parameter.value, err)
 				return false
 			}
+		case "storageFullWait":
+			if parsed, err := time.ParseDuration(parameter.value); err == nil {
+				mountOptions.storageFullWait = &parsed
+			} else {
+				fmt.Fprintf(os.Stderr, "failed to parse 'storageFullWait' value %q: %v\n", parameter.value, err)
+				return false
+			}
 		case "asyncDio":
 			if parsed, err := strconv.ParseBool(parameter.value); err == nil {
 				mountOptions.asyncDio = &parsed
