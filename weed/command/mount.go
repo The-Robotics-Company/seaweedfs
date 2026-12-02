@@ -79,6 +79,7 @@ type MountOptions struct {
 
 	// FUSE performance options
 	writebackCache          *bool
+	storageFullWait         *time.Duration
 	asyncDio                *bool
 	nfsExport               *bool
 	cacheSymlink            *bool
@@ -178,6 +179,7 @@ func init() {
 
 	// FUSE performance options
 	mountOptions.writebackCache = cmdMount.Flag.Bool("writebackCache", false, "enable FUSE writeback cache for improved write performance (at risk of data loss on crash)")
+	mountOptions.storageFullWait = cmdMount.Flag.Duration("storageFullWait", 0, "keep retrying chunk uploads, blocking writers, for up to about this long while the cluster has no writable volume, then fail with ENOSPC; 0 fails at once")
 	mountOptions.asyncDio = cmdMount.Flag.Bool("asyncDio", false, "enable async direct I/O for better concurrency")
 	mountOptions.nfsExport = cmdMount.Flag.Bool("nfsExport", false, "support file handles that outlive the kernel's inode cache or, without -filer.tokenFile, a mount restart, for re-exporting the mount over NFS")
 	mountOptions.cacheSymlink = cmdMount.Flag.Bool("cacheSymlink", false, "enable symlink caching to reduce metadata lookups")
