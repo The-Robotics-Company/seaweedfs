@@ -38,11 +38,14 @@ type Manager struct {
 // sessionState is one session's index and lease state. keys maps each key the
 // session holds locks on to its lease there, which only a scoped session has.
 // lastSeen is an unscoped session's last keepalive, zero until it renews: only
-// renewing sessions are leased. floors maps a scoped session's grant to the
+// renewing sessions are leased as a whole. granted is when an unscoped session
+// that has not renewed yet was first granted a lock: its first keepalive is due
+// within the TTL from then. floors maps a scoped session's grant to the
 // deadline every live key under it reaches.
 type sessionState struct {
 	keys     map[string]keyLease
 	lastSeen time.Time
+	granted  time.Time
 	floors   map[string]time.Time
 }
 
@@ -94,9 +97,9 @@ func NewManagerWithClock(now func() time.Time) *Manager {
 }
 
 // Renew records a keepalive from a session. An unscoped session is placed under
-// lease management as a whole, regardless of key: only sessions that have
-// renewed are subject to ReapExpired, so a session that never sends keepalives
-// (e.g. before the mount keepalive exists) is never reaped. A scoped session
+// lease management as a whole, regardless of key, from its first grant on (see
+// TryLock), so a session that dies before its first keepalive is reaped too. A
+// scoped session
 // renews its existing lease on key, keeping the Grant the key was taken under,
 // and its other live leases taken under lease.Grant.
 func (m *Manager) Renew(key string, ss Session, lease Lease) {
@@ -119,8 +122,8 @@ func (m *Manager) Renew(key string, ss Session, lease Lease) {
 
 // ReapExpired releases the locks of every leased unscoped session whose last
 // keepalive is older than ttl — a dead or partitioned mount — and of every
-// scoped lease past its deadline. Unscoped sessions that never renewed are left
-// untouched. Returns the reaped session ids.
+// scoped lease past its deadline. An unscoped session that never renewed is
+// reaped ttl after its first grant. Returns the reaped session ids.
 func (m *Manager) ReapExpired(ttl time.Duration) []uint64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -129,7 +132,11 @@ func (m *Manager) ReapExpired(ttl time.Duration) []uint64 {
 	var reaped []uint64
 	for ss, st := range m.sessions {
 		if ss.Principal == "" {
-			if st.lastSeen.IsZero() || st.lastSeen.After(cutoff) {
+			seen := st.lastSeen
+			if seen.IsZero() {
+				seen = st.granted
+			}
+			if seen.IsZero() || seen.After(cutoff) {
 				continue
 			}
 			for key := range st.keys {
@@ -179,6 +186,11 @@ func (m *Manager) TryLock(key string, lk Range, lease Lease) (Range, bool, error
 	m.index(lk.Session(), key)
 	if lk.Principal != "" {
 		m.lease(lk.Session(), key, lease)
+	} else if st := m.sessions[lk.Session()]; st.lastSeen.IsZero() && st.granted.IsZero() {
+		// Counted from the first grant: a mount killed before its first
+		// keepalive (5s) would otherwise hold these locks until the filer
+		// restarts.
+		st.granted = m.now()
 	}
 	return Range{}, true, nil
 }

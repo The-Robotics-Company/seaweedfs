@@ -524,17 +524,25 @@ func TestUnscopedPosixLocksKeepTheirBehaviour(t *testing.T) {
 		t.Fatalf("a scoped token changed an unscoped lock: %+v", got)
 	}
 
-	// Unscoped sessions are leased only once they renew, as a whole.
-	h.at(time.Hour)
+	// Unscoped sessions are leased as a whole, from their first grant until
+	// their first keepalive and from each keepalive on.
+	h.at(posixLockSessionTTL / 2)
 	if reaped := h.fs.posixLocks.ReapExpired(posixLockSessionTTL); len(reaped) != 0 {
-		t.Fatalf("a never-renewed unscoped session must not be reaped, got %v", reaped)
+		t.Fatalf("an unscoped session within the ttl of its first grant must not be reaped, got %v", reaped)
 	}
 	h.must(scoped, posixOwnershipKey, filer_pb.PosixLockOp_KEEP_ALIVE, &filer_pb.PosixLockRange{Sid: 1})
-	h.at(time.Hour + posixLockSessionTTL)
-	if reaped := h.fs.posixLocks.ReapExpired(posixLockSessionTTL); len(reaped) != 0 {
-		t.Fatalf("a scoped keepalive must not lease an unscoped session, got %v", reaped)
+	h.at(posixLockSessionTTL + time.Second)
+	if reaped := h.fs.posixLocks.ReapExpired(posixLockSessionTTL); len(reaped) != 1 || reaped[0] != 1 {
+		t.Fatalf("a never-renewed unscoped session past the ttl should be reaped, a scoped keepalive does not renew it, got %v", reaped)
 	}
+	h.at(time.Hour)
+	h.must(tokenless, posixOwnershipKey, filer_pb.PosixLockOp_TRY_LOCK, pbLock(0, 99, posixlock.Write, 1, 2, 7, false))
+	h.at(time.Hour + posixLockSessionTTL/2)
 	h.must(tokenless, scopePosixLockKeyPrefix+"/elsewhere", filer_pb.PosixLockOp_KEEP_ALIVE, &filer_pb.PosixLockRange{Sid: 1})
+	h.at(time.Hour + posixLockSessionTTL + time.Second)
+	if reaped := h.fs.posixLocks.ReapExpired(posixLockSessionTTL); len(reaped) != 0 {
+		t.Fatalf("a keepalive on any key renews the whole unscoped session, got %v", reaped)
+	}
 	h.at(2*time.Hour + posixLockSessionTTL)
 	if reaped := h.fs.posixLocks.ReapExpired(posixLockSessionTTL); len(reaped) != 1 || reaped[0] != 1 {
 		t.Fatalf("a renewed unscoped session should be reaped after the ttl, got %v", reaped)

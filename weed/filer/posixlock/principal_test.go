@@ -145,25 +145,28 @@ func TestManagerScopedRenewWithoutLocksLeasesNothing(t *testing.T) {
 	}
 }
 
-func TestManagerReapExpiredDropsScopedLeasesAndKeepsUnleasedUnscopedLocks(t *testing.T) {
+func TestManagerReapExpiredDropsScopedLeasesAndUnscopedLocksNeverRenewed(t *testing.T) {
 	m, clock, start := newScopedTestManager()
 	lease := Lease{TTL: 15 * time.Second, NotAfter: start.Add(time.Hour)}
 	m.TryLock("scoped", Range{Start: 0, End: 9, Type: Write, Sid: 1, Owner: 1, Principal: "a"}, lease)
 	m.TryLock("unscoped", Range{Start: 0, End: 9, Type: Write, Sid: 1, Owner: 1}, lease)
 
+	clock.Set(start.Add(10 * time.Second))
+	if reaped := m.ReapExpired(15 * time.Second); len(reaped) != 0 {
+		t.Fatalf("nothing should be reaped within the ttl, got %v", reaped)
+	}
+	// The unscoped session never renewed: its first keepalive was due within
+	// the ttl of its first grant.
 	clock.Set(start.Add(time.Hour))
-	if reaped := m.ReapExpired(15 * time.Second); len(reaped) != 1 || reaped[0] != 1 {
-		t.Fatalf("only the scoped lease should be reaped, got %v", reaped)
+	if reaped := m.ReapExpired(15 * time.Second); len(reaped) != 2 {
+		t.Fatalf("both sessions should be reaped, got %v", reaped)
 	}
 	held := m.Snapshot()
-	if len(held["scoped"]) != 0 || len(held["unscoped"]) != 1 {
-		t.Fatalf("sweep should drop the scoped lock and keep the never-renewed unscoped one: %+v", held)
+	if len(held["scoped"]) != 0 || len(held["unscoped"]) != 0 {
+		t.Fatalf("sweep should drop both locks: %+v", held)
 	}
-	if _, ok := m.sessions[Session{Principal: "a", Sid: 1}]; ok {
-		t.Fatal("reaped leases should be forgotten")
-	}
-	if !holds(m, Session{Sid: 1}, "unscoped") {
-		t.Fatal("the unscoped session's index must survive")
+	if len(m.sessions) != 0 {
+		t.Fatalf("reaped sessions should be forgotten: %+v", m.sessions)
 	}
 }
 
