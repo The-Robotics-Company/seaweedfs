@@ -90,27 +90,69 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 
 	// Acquire distributed lock for write opens. The lock is held with
 	// auto-renewal until the file handle is released (close).
-	// Use the filer path as the lock key since inode numbers are
-	// assigned per-mount and differ across mount instances.
-	if wfs.lockClient != nil && flags&fuse.O_ANYWRITE != 0 && fileHandle.dlmLock == nil {
-		owner := fmt.Sprintf("mount-%d", wfs.signature)
-		fileHandle.dlmLock = wfs.lockClient.NewBlockingLongLivedLock(
-			string(path), owner, lock_manager.LiveLockTTL,
-		)
-		if fileHandle.dlmLock == nil {
-			// No lock server is reachable: proceeding would silently drop
-			// cross-mount write serialization, so fail the open instead.
+	if wfs.lockClient != nil && flags&fuse.O_ANYWRITE != 0 {
+		if status := wfs.acquireHandleDLM(ctx, fileHandle, path); status != fuse.OK {
 			wfs.ReleaseHandle(openFh)
-			return nil, 0, fuse.Status(syscall.EAGAIN)
-		}
-		glog.V(1).Infof("DLM lock acquired for %s", path)
-		// The previous holder's flush may not have reached the local cache,
-		// and the lock orders this writer after it: take the filer's entry.
-		if entry, version, err := wfs.lookupFilerEntry(ctx, path); err == nil {
-			fileHandle.installAckedEntry(entry, version.tsNs, version.signature)
+			return nil, 0, status
 		}
 	}
 	return fileHandle, openFh, fuse.OK
+}
+
+// acquireHandleDLM takes the distributed write lock for a write open of fh,
+// unless the handle already holds it. Opens of one inode share the handle, and
+// the lock is held by the mount, not by an open: a second write open racing
+// the first must wait for the first's acquisition and reuse it. Acquiring it
+// again would wait on this mount's own lock, which the handle holds until its
+// last open closes, and that open, the waiting one, never completes.
+// Use the filer path as the lock key since inode numbers are assigned
+// per-mount and differ across mount instances.
+//
+// The wait, for the slot or for another mount's lock, ends with EINTR when ctx
+// is done: the open was interrupted, and an open stuck behind another mount's
+// writer must stay killable.
+func (wfs *WFS) acquireHandleDLM(ctx context.Context, fh *FileHandle, path util.FullPath) fuse.Status {
+	select {
+	case fh.dlmAcquire <- struct{}{}:
+	case <-ctx.Done():
+		return fuse.EINTR
+	}
+	defer func() { <-fh.dlmAcquire }()
+	fhActiveLock := wfs.fhLockTable.AcquireLock("acquireHandleDLM", fh.fh, util.ExclusiveLock)
+	held := fh.dlmLock != nil
+	wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+	if held {
+		return fuse.OK
+	}
+	owner := fmt.Sprintf("mount-%d", wfs.signature)
+	dlmLock, err := wfs.lockClient.NewBlockingLongLivedLockContext(ctx, string(path), owner, lock_manager.LiveLockTTL, 0)
+	if err != nil {
+		if ctx.Err() != nil {
+			return fuse.EINTR
+		}
+		// No lock server is reachable: proceeding would silently drop
+		// cross-mount write serialization, so fail the open instead.
+		glog.Warningf("create lock %s: %v", path, err)
+		return fuse.Status(syscall.EAGAIN)
+	}
+	fhActiveLock = wfs.fhLockTable.AcquireLock("acquireHandleDLM", fh.fh, util.ExclusiveLock)
+	if fh.dlmLock == nil {
+		fh.dlmLock = dlmLock
+		dlmLock = nil
+	}
+	wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+	if dlmLock != nil {
+		// A rename handed the handle a lock meanwhile; keep that one.
+		dlmLock.Stop()
+		return fuse.OK
+	}
+	glog.V(1).Infof("DLM lock acquired for %s", path)
+	// The previous holder's flush may not have reached the local cache,
+	// and the lock orders this writer after it: take the filer's entry.
+	if entry, version, err := wfs.lookupFilerEntry(ctx, path); err == nil {
+		fh.installAckedEntry(entry, version.tsNs, version.signature)
+	}
+	return fuse.OK
 }
 
 // lookupFilerEntry reads path from the filer, bypassing the local cache, in
