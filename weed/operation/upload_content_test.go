@@ -1519,3 +1519,91 @@ func TestUploadWithRetryReturnsProofOfFinalAssignment(t *testing.T) {
 		})
 	}
 }
+
+// A volume short of writable replicas fails every write to the same file id,
+// so the upload re-assigns at once: no same-fid retry, no backoff first. Here
+// through the filer proxy, as a mount with -volumeServerAccess=filerProxy does.
+func TestUploadWithRetryDataReassignsAtOnceOnReplicaShortfall(t *testing.T) {
+	shortfall := `{"error":"writable replication locations [1] is less than volume 8 replication copy count [2]"}`
+	httpClient := &scriptedHTTPClient{
+		responses: map[string][]scriptedHTTPResponse{
+			"http://filer/?proxyChunkId=8,first": {
+				{status: http.StatusInternalServerError, body: shortfall},
+			},
+			"http://filer/?proxyChunkId=9,second": {
+				{status: http.StatusCreated, body: `{"name":"t.db","size":3}`},
+			},
+		},
+	}
+	uploader := newUploader(httpClient)
+
+	fids := []string{"8,first", "9,second"}
+	assignCalls := 0
+	started := time.Now()
+	fileID, _, err := uploader.uploadWithRetryData(func() (string, string, security.EncodedJwt, bool, error) {
+		fid := fids[assignCalls]
+		assignCalls++
+		return fid, "volume", "", false, nil
+	}, &UploadOption{
+		Filename:     "t.db",
+		GenUploadUrl: func(_, fileId string) string { return "http://filer/?proxyChunkId=" + fileId },
+	}, []byte("abc"))
+	elapsed := time.Since(started)
+
+	if err != nil {
+		t.Fatalf("expected success after reassignment, got %v", err)
+	}
+	if fileID != "9,second" || assignCalls != 2 {
+		t.Fatalf("got file id %s after %d assigns, want 9,second after 2", fileID, assignCalls)
+	}
+	if len(httpClient.calls) != 2 {
+		t.Fatalf("got %d upload attempts %v, want 2: the shortfall fid must not be retried", len(httpClient.calls), httpClient.calls)
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("re-assignment took %v: it waited out a backoff", elapsed)
+	}
+}
+
+// Immediate re-assignment is bounded; past it the regular retry, with its
+// backoff, takes over.
+func TestUploadReplicaShortfallImmediateReassignsBounded(t *testing.T) {
+	shortfall := `{"error":"replication locations [1] is less than volume 8 replication copy count [2]"}`
+	responses := map[string][]scriptedHTTPResponse{}
+	var fids []string
+	for i := 0; i <= maxImmediateReassigns+1; i++ {
+		fid := fmt.Sprintf("8,%d", i)
+		fids = append(fids, fid)
+		responses["http://volume/"+fid] = []scriptedHTTPResponse{{status: http.StatusInternalServerError, body: shortfall}}
+	}
+	last := fids[len(fids)-1]
+	responses["http://volume/"+last] = []scriptedHTTPResponse{{status: http.StatusCreated, body: `{"name":"t.db","size":3}`}}
+	uploader := newUploader(&scriptedHTTPClient{responses: responses})
+
+	assignCalls := 0
+	var assignedAt []time.Time
+	fileID, _, err := uploader.uploadWithRetryData(func() (string, string, security.EncodedJwt, bool, error) {
+		assignedAt = append(assignedAt, time.Now())
+		fid := fids[assignCalls]
+		assignCalls++
+		return fid, "volume", "", false, nil
+	}, &UploadOption{Filename: "t.db"}, []byte("abc"))
+	if err != nil || fileID != last {
+		t.Fatalf("got %s, %v; want %s", fileID, err, last)
+	}
+	if gap := assignedAt[maxImmediateReassigns+1].Sub(assignedAt[maxImmediateReassigns]); gap < 500*time.Millisecond {
+		t.Fatalf("assign %d came %v after the previous one: the bound did not hand over to the backoff", maxImmediateReassigns+2, gap)
+	}
+}
+
+func TestIsReplicaShortfallError(t *testing.T) {
+	for msg, want := range map[string]bool{
+		"writable replication locations [1] is less than volume 8 replication copy count [2]": true,
+		"replication locations [0] is less than volume 3 replication copy count [2]":          true,
+		"failed to write to replicas for volume 1: [x:8080]: connection refused":              false,
+		"volume size limit exceeded": false,
+	} {
+		if got := isReplicaShortfallError(msg); got != want {
+			t.Errorf("isReplicaShortfallError(%q) = %v, want %v", msg, got, want)
+		}
+	}
+}
