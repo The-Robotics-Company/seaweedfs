@@ -205,3 +205,30 @@ func TestUnlinkOfANameMissingFromACachedDirectory(t *testing.T) {
 	applyEvent(t, mc, 401, hardLinkName("file-1", "d", 3), nil)
 	wantLinks(t, mc, 2, "/d/a", "/d/b")
 }
+
+// Every name of a hard-linked file reads the file's shared record, and with
+// it the commit stamp of the file's last write through any name. The delete
+// of one name, logged on another filer and delivered after a later link of
+// the file, was fenced out by that stamp: the name stayed in the cache for
+// good (storm.sh on rc2: "d2/client-aws-1.9463: unexpected").
+func TestDelayedUnlinkRemovesANameWhoseFileWasWrittenSince(t *testing.T) {
+	mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true, "/d": true})
+	defer mc.Shutdown()
+	stamped := func(name string, count int32, tsNs int64) *filer_pb.Entry {
+		entry := hardLinkName("file-1", name, count)
+		entry.CommitTsNs = tsNs
+		return entry
+	}
+	applyEvent(t, mc, 100, nil, stamped("a", 2, 100))
+	applyEvent(t, mc, 101, nil, stamped("b", 2, 101))
+
+	// the filer unlinked a at 200, then linked c at 300 (2 - 1 + 1)
+	applyEvent(t, mc, 300, stamped("b", 1, 101), stamped("b", 2, 300))
+	applyEvent(t, mc, 300, nil, stamped("c", 2, 300))
+	applyEvent(t, mc, 200, stamped("a", 2, 100), nil)
+
+	if entry, _, err := mc.FindEntry(context.Background(), "/d/a"); err == nil && entry != nil {
+		t.Errorf("/d/a is still cached after its delete")
+	}
+	wantLinks(t, mc, 2, "/d/b", "/d/c")
+}
