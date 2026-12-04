@@ -142,6 +142,7 @@ type metadataApplyRequest struct {
 	snapshotTsNs int64
 	sections     *sectionList    // the completed build's section table
 	refresh      *sectionRefresh // one section re-listing to reconcile
+	linked       []*filer.Entry  // the completed build's hard-linked entries
 	resetFn      func()
 	done         chan error
 }
@@ -228,10 +229,13 @@ func (mc *MetaCache) doBatchInsertEntries(ctx context.Context, entries []*filer.
 func (mc *MetaCache) AtomicUpdateEntryFromFiler(ctx context.Context, oldPath util.FullPath, newEntry *filer.Entry) error {
 	mc.Lock()
 	defer mc.Unlock()
-	return mc.atomicUpdateEntryFromFilerLocked(ctx, oldPath, newEntry, false, 0)
+	return mc.atomicUpdateEntryFromFilerLocked(ctx, oldPath, newEntry, false, 0, nil)
 }
 
-func (mc *MetaCache) atomicUpdateEntryFromFilerLocked(ctx context.Context, oldPath util.FullPath, newEntry *filer.Entry, allowUncachedInsert bool, versionTsNs int64) error {
+// atomicUpdateEntryFromFilerLocked moves the entry at oldPath to newEntry, or
+// removes it when newEntry is nil. unlinked is the hard link of the name a
+// delete event takes away, nil for any other change.
+func (mc *MetaCache) atomicUpdateEntryFromFilerLocked(ctx context.Context, oldPath util.FullPath, newEntry *filer.Entry, allowUncachedInsert bool, versionTsNs int64, unlinked filer.HardLinkId) error {
 	entry, err := mc.localStore.FindEntry(ctx, oldPath)
 	if err != nil && err != filer_pb.ErrNotFound {
 		glog.Errorf("Metacache: find entry error: %v", err)
@@ -243,6 +247,16 @@ func (mc *MetaCache) atomicUpdateEntryFromFilerLocked(ctx context.Context, oldPa
 		glog.V(3).Infof("DeleteEntry %s", oldPath)
 		if err := mc.localStore.DeleteEntry(ctx, oldPath); err != nil {
 			return err
+		}
+	}
+	if newEntry == nil && len(unlinked) > 0 && oldPath != "" {
+		// The name counts in the cache unless another file took it: a name
+		// not stored here, in a directory not cached or one whose listing
+		// missed it, was not taken off either. A removal this cache applied
+		// itself left the name a tombstone at least as new as the event, which
+		// gated oldPath out above, and the count a floor as new.
+		if entry == nil || string(entry.HardLinkId) == string(unlinked) {
+			mc.dropUnlinkedNameLocked(ctx, unlinked, versionTsNs)
 		}
 	}
 	if vacatingOldPath {
@@ -271,6 +285,58 @@ func (mc *MetaCache) atomicUpdateEntryFromFilerLocked(ctx context.Context, oldPa
 		}
 	}
 	return nil
+}
+
+// installListedLinksLocked sets the shared records of the hard-linked files a
+// directory listing at snapshotTsNs holds, from the listing. A build stores
+// the listed names past the record, which every cached name of a file reads
+// over its own: one left from an earlier listing or event went on counting
+// names the filer had dropped since, and with no record at all the names
+// counted apart, so an unlink reached none of the others. A record newer than
+// the listing stays, as does any record where the listing has no snapshot to
+// order it by.
+func (mc *MetaCache) installListedLinksLocked(ctx context.Context, linked []*filer.Entry, snapshotTsNs int64) {
+	for _, entry := range linked {
+		if snapshotTsNs == 0 {
+			if _, err := mc.localStore.KvGet(ctx, entry.HardLinkId); !errors.Is(err, filer.ErrKvNotFound) {
+				continue
+			}
+		} else if mc.hardLinkVersionFloorLocked(ctx, entry.HardLinkId) > snapshotTsNs {
+			continue
+		}
+		blob, err := entry.EncodeAttributesAndChunks()
+		if err == nil {
+			err = mc.localStore.KvPut(ctx, entry.HardLinkId, blob)
+		}
+		if err != nil {
+			glog.V(1).Infof("set hard link %x of listed %s: %v", []byte(entry.HardLinkId), entry.FullPath, err)
+			continue
+		}
+		mc.noteHardLinkVersionLocked(ctx, entry.HardLinkId, snapshotTsNs)
+	}
+}
+
+// dropUnlinkedNameLocked takes the name a delete event removed off the count
+// of its hard-linked file, which the file's other cached names read.
+//
+// The cache deletes every name as a rename does (OP "MV"), leaving the count
+// alone, and the filer sends no event for the names that stay. Without this
+// they went on showing the count from before the unlink, or before a rename
+// over one of them, until their directory was listed again. A count newer
+// than the event, from a later write of the file or from a fresh listing,
+// already left the name out. With no cached name, there is no count to lower.
+func (mc *MetaCache) dropUnlinkedNameLocked(ctx context.Context, hardLinkId filer.HardLinkId, versionTsNs int64) {
+	if versionTsNs != 0 && mc.hardLinkVersionFloorLocked(ctx, hardLinkId) >= versionTsNs {
+		return
+	}
+	if _, err := mc.localStore.KvGet(ctx, hardLinkId); err != nil {
+		return
+	}
+	if err := mc.localStore.DeleteHardLink(ctx, hardLinkId); err != nil {
+		glog.V(1).Infof("drop an unlinked name of hard link %x: %v", []byte(hardLinkId), err)
+		return
+	}
+	mc.noteHardLinkVersionLocked(ctx, hardLinkId, versionTsNs)
 }
 
 func (mc *MetaCache) shouldHideEntry(fullpath util.FullPath) bool {
@@ -366,11 +432,19 @@ func (mc *MetaCache) BeginDirectoryBuild(ctx context.Context, dirPath util.FullP
 }
 
 func (mc *MetaCache) CompleteDirectoryBuild(ctx context.Context, dirPath util.FullPath, snapshotTsNs int64, sectionBounds []string) error {
+	return mc.CompleteDirectoryBuildLinked(ctx, dirPath, snapshotTsNs, sectionBounds, nil)
+}
+
+// CompleteDirectoryBuildLinked completes a build whose listing held the
+// hard-linked entries linked: their files' shared records are set from the
+// listing, as an event sets them (installListedLinksLocked).
+func (mc *MetaCache) CompleteDirectoryBuildLinked(ctx context.Context, dirPath util.FullPath, snapshotTsNs int64, sectionBounds []string, linked []*filer.Entry) error {
 	return mc.enqueueAndWait(ctx, metadataApplyRequest{
 		kind:         metadataCompleteBuild,
 		buildPath:    dirPath,
 		snapshotTsNs: snapshotTsNs,
 		sections:     newSectionTable(sectionBounds),
+		linked:       linked,
 	})
 }
 
@@ -1114,7 +1188,7 @@ func (mc *MetaCache) handleApplyRequest(req metadataApplyRequest) error {
 	case metadataBeginBuild:
 		return mc.beginDirectoryBuildNow(req.buildPath)
 	case metadataCompleteBuild:
-		return mc.completeDirectoryBuildNow(req.ctx, req.buildPath, req.snapshotTsNs, req.sections)
+		return mc.completeDirectoryBuildNow(req.ctx, req.buildPath, req.snapshotTsNs, req.sections, req.linked)
 	case metadataAbortBuild:
 		return mc.abortDirectoryBuildNow(req.buildPath)
 	case metadataPurgeDir:
@@ -1433,7 +1507,11 @@ func (mc *MetaCache) applyMetadataResponseLocked(ctx context.Context, resp *file
 			mc.noteSectionChangeLocked(newEntry.FullPath, now)
 		}
 	}
-	err := mc.atomicUpdateEntryFromFilerLocked(ctx, oldPath, newEntry, allowUncachedInsert, resp.TsNs)
+	var unlinked filer.HardLinkId
+	if message.NewEntry == nil && message.OldEntry != nil && !message.OldEntry.IsDirectory {
+		unlinked = message.OldEntry.HardLinkId
+	}
+	err := mc.atomicUpdateEntryFromFilerLocked(ctx, oldPath, newEntry, allowUncachedInsert, resp.TsNs, unlinked)
 	if err == nil && hideNewPath {
 		if purgeErr := mc.purgeEntryLocked(ctx, newPath, message.NewEntry.IsDirectory); purgeErr != nil {
 			err = purgeErr
@@ -1493,7 +1571,7 @@ func (mc *MetaCache) purgeDirectoryChildrenNow(ctx context.Context, dirPath util
 	return mc.localStore.DeleteFolderChildren(ctx, dirPath)
 }
 
-func (mc *MetaCache) completeDirectoryBuildNow(ctx context.Context, dirPath util.FullPath, snapshotTsNs int64, sections *sectionList) error {
+func (mc *MetaCache) completeDirectoryBuildNow(ctx context.Context, dirPath util.FullPath, snapshotTsNs int64, sections *sectionList, linked []*filer.Entry) error {
 	state := mc.buildingDirs[dirPath]
 	delete(mc.buildingDirs, dirPath)
 
@@ -1517,6 +1595,7 @@ func (mc *MetaCache) completeDirectoryBuildNow(ctx context.Context, dirPath util
 		delete(mc.dirVersionFloors, dirPath)
 		mc.deleteChildVersionRecordsLocked(ctx, dirPath)
 	}
+	mc.installListedLinksLocked(ctx, linked, snapshotTsNs)
 	mc.Unlock()
 
 	for i, event := range state.bufferedEvents {
