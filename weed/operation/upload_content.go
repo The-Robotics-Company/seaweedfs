@@ -149,7 +149,26 @@ type uploadStatusError struct {
 	expiredBeforeAppend bool
 	stalled             bool // the stall watchdog or the body deadline cancelled this attempt's request
 	deadlineCut         bool // the body deadline, not the watchdog, made that cut
-	err                 error
+	// replicaShortfall: the volume has fewer writable replicas than its
+	// replication needs, so every write to this file id fails until a server
+	// comes back; only a fresh assignment, which the master no longer gives
+	// out on that volume, can succeed.
+	replicaShortfall bool
+	err              error
+}
+
+// isReplicaShortfallError matches the volume server's refusal of a write to a
+// volume with too few writable replicas (store_replicate.go), as relayed
+// directly or through the filer proxy.
+func isReplicaShortfallError(msg string) bool {
+	return strings.Contains(msg, "locations [") && strings.Contains(msg, "replication copy count [")
+}
+
+// IsUploadReplicaShortfall reports an upload refused because its volume has
+// fewer writable replicas than its replication needs.
+func IsUploadReplicaShortfall(err error) bool {
+	var se *uploadStatusError
+	return errors.As(err, &se) && se.replicaShortfall
 }
 
 func (e *uploadStatusError) Error() string { return e.err.Error() }
@@ -218,6 +237,10 @@ func ShouldReassignUpload(err error) bool {
 	return strings.Contains(err.Error(), "transport")
 }
 
+// maxImmediateReassigns bounds the re-assignments made without a backoff
+// after a replica shortfall, before the regular retry takes over.
+const maxImmediateReassigns = 3
+
 // assignVolumeTimeout bounds a single AssignVolume RPC so an overwhelmed filer
 // can't block the caller forever. Overridable in tests.
 var assignVolumeTimeout = 30 * time.Second
@@ -274,7 +297,7 @@ func (uploader *Uploader) uploadWithRetryData(assignFn func() (fileId string, ho
 	if err != nil {
 		return "", nil, err
 	}
-	doUploadFunc := func() error {
+	doUploadOnce := func() error {
 		var host string
 		var auth security.EncodedJwt
 		var fsync bool
@@ -301,6 +324,17 @@ func (uploader *Uploader) uploadWithRetryData(assignFn func() (fileId string, ho
 
 		uploadResult, err = uploader.retriedUploadData(context.Background(), prepared, uploadOption)
 		return err
+	}
+	// A volume short of writable replicas (one of its servers just died) is
+	// re-assigned at once: the master has already dropped it from the
+	// writable list, so the next assignment lands on a healthy volume, and
+	// waiting out the retry backoff first would only stall the writer.
+	doUploadFunc := func() error {
+		for i := 0; ; i++ {
+			if err := doUploadOnce(); i >= maxImmediateReassigns || !IsUploadReplicaShortfall(err) {
+				return err
+			}
+		}
 	}
 
 	// A credential can expire while the first HTTP request is queued. Bound
@@ -492,6 +526,11 @@ func (uploader *Uploader) retriedUploadData(ctx context.Context, prepared *prepa
 			// same-FID retry is enough and reassignment is both unnecessary and
 			// wrong (the proxy owns the FID). Keep that same-FID retry for it.
 			if statusErr.StatusCode == http.StatusConflict || (statusErr.StatusCode == http.StatusUnauthorized && statusErr.expiredBeforeAppend && !util_http.IsProxyChunkUrl(option.UploadUrl)) {
+				return nil, err
+			}
+			// The same file id fails the same way until a replica server is
+			// back; the caller re-assigns instead.
+			if statusErr.replicaShortfall {
 				return nil, err
 			}
 			if statusErr.stalled {
@@ -935,7 +974,7 @@ func (uploader *Uploader) upload_content(ctx context.Context, fillBufferFunction
 	}
 	if ret.Error != "" {
 		stats.UploadErrorCounter.WithLabelValues(strconv.Itoa(resp.StatusCode)).Inc()
-		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, err: fmt.Errorf("unmarshalled error %v: %v", option.UploadUrl, ret.Error)}
+		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, replicaShortfall: resp.StatusCode >= http.StatusInternalServerError && isReplicaShortfallError(ret.Error), err: fmt.Errorf("unmarshalled error %v: %v", option.UploadUrl, ret.Error)}
 	}
 	if bps := uploadObservedBps(bodySize, movedIn); bps > 0 {
 		uploader.fastUploadHosts.Store(req.URL.Host, fastHostMark{at: time.Now().UnixNano(), bps: bps})

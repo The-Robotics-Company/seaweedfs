@@ -151,7 +151,28 @@ func posixLockContext(cancel <-chan struct{}) (context.Context, context.CancelFu
 	return ctx, cancelFn
 }
 
+// tryPosixLock asks the key's owner filer for lk, sending along the locks lk's
+// owner already holds on key. A fresh owner, still rebuilding its table from
+// re-assertions, grants at once a request those holdings cover (a downgrade or
+// narrowing) instead of deferring it: SQLite treats a refused
+// EXCLUSIVE-to-SHARED downgrade as SQLITE_IOERR_RDLOCK, not as a retry.
+func (wfs *WFS) tryPosixLock(ctx context.Context, key string, lk posixlock.Range) (*filer_pb.PosixLockResponse, error) {
+	held := wfs.posixOwn.OwnerLocks(key, lk)
+	return wfs.callPosixLockWith(ctx, key, filer_pb.PosixLockOp_TRY_LOCK, lk, held)
+}
+
 func (wfs *WFS) callPosixLock(ctx context.Context, key string, op filer_pb.PosixLockOp, lk posixlock.Range) (*filer_pb.PosixLockResponse, error) {
+	return wfs.callPosixLockWith(ctx, key, op, lk, nil)
+}
+
+func (wfs *WFS) callPosixLockWith(ctx context.Context, key string, op filer_pb.PosixLockOp, lk posixlock.Range, held []posixlock.Range) (*filer_pb.PosixLockResponse, error) {
+	var pbHeld []*filer_pb.PosixLockRange
+	for _, l := range held {
+		pbHeld = append(pbHeld, &filer_pb.PosixLockRange{
+			Start: l.Start, End: l.End, Type: l.Type,
+			Sid: l.Sid, Owner: l.Owner, Pid: l.Pid, IsFlock: l.IsFlock,
+		})
+	}
 	var resp *filer_pb.PosixLockResponse
 	err := wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 		var e error
@@ -162,6 +183,7 @@ func (wfs *WFS) callPosixLock(ctx context.Context, key string, op filer_pb.Posix
 				Start: lk.Start, End: lk.End, Type: lk.Type,
 				Sid: lk.Sid, Owner: lk.Owner, Pid: lk.Pid, IsFlock: lk.IsFlock,
 			},
+			Locks: pbHeld,
 		})
 		return e
 	})
@@ -207,7 +229,7 @@ func (wfs *WFS) routedSetLk(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status {
 	}
 	ctx, done := posixLockContext(cancel)
 	defer done()
-	resp, err := wfs.callPosixLock(ctx, key, filer_pb.PosixLockOp_TRY_LOCK, lk)
+	resp, err := wfs.tryPosixLock(ctx, key, lk)
 	if err != nil {
 		glog.Warningf("routed SetLk %s: %v", key, err)
 		return fuse.EIO
@@ -236,7 +258,7 @@ func (wfs *WFS) routedSetLkw(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status 
 	wfs.routedLockWaiters.Add(1)
 	defer wfs.routedLockWaiters.Add(-1)
 	status := posixPollAcquire(cancel, func() (bool, error) {
-		resp, err := wfs.callPosixLock(ctx, key, filer_pb.PosixLockOp_TRY_LOCK, lk)
+		resp, err := wfs.tryPosixLock(ctx, key, lk)
 		if err != nil {
 			return false, err
 		}

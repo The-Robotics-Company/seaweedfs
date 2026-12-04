@@ -119,7 +119,11 @@ func (fs *FilerServer) PosixLock(ctx context.Context, req *filer_pb.PosixLockReq
 		// else defer the grant so the client retries rather than risk a
 		// double-grant. A deferred grant becomes EAGAIN for non-blocking SetLk and
 		// a retry for the blocking SetLkw poll — never a spurious grant.
-		if !req.CoolingProbe {
+		// A request that only narrows or downgrades locks its owner already
+		// holds cannot double-grant, so it skips the deferral: SQLite turns a
+		// refused downgrade (EXCLUSIVE to SHARED after a commit) into
+		// SQLITE_IOERR_RDLOCK, not a retry.
+		if !req.CoolingProbe && !fs.posixNarrowsOwnLocks(req, lk) {
 			if c, deferGrant := fs.posixCoolingOrWarmup(ctx, req.Key, lk); c != nil {
 				resp.HasConflict = true
 				resp.Conflict = c
@@ -223,7 +227,7 @@ func checkScopedPosixLockRanges(req *filer_pb.PosixLockRequest) error {
 	if req.Op == filer_pb.PosixLockOp_TRY_LOCK && !valid(req.Lock) {
 		return status.Error(codes.InvalidArgument, "malformed lock range")
 	}
-	if req.Op == filer_pb.PosixLockOp_KEEP_ALIVE {
+	if req.Op == filer_pb.PosixLockOp_KEEP_ALIVE || req.Op == filer_pb.PosixLockOp_TRY_LOCK {
 		for _, l := range req.Locks {
 			if !valid(l) {
 				return status.Error(codes.InvalidArgument, "malformed re-asserted lock range")
@@ -231,6 +235,22 @@ func checkScopedPosixLockRanges(req *filer_pb.PosixLockRequest) error {
 		}
 	}
 	return nil
+}
+
+// posixNarrowsOwnLocks reports whether lk lies within locks its owner holds,
+// by this owner's table or by the holdings the mount sent along with the
+// request (req.Locks). A fresh owner may not have rebuilt the table from
+// re-assertions yet, and the holdings are trusted as a re-assertion is: if lk's
+// owner holds them, no other owner holds a lock lk could conflict with that
+// the holdings did not already exclude.
+func (fs *FilerServer) posixNarrowsOwnLocks(req *filer_pb.PosixLockRequest, lk posixlock.Range) bool {
+	held := fs.posixLocks.OwnerLocks(req.Key, lk)
+	for _, l := range req.Locks {
+		h := posixRangeFromPb(l)
+		h.Principal = lk.Principal // a request speaks only for its own principal
+		held = append(held, h)
+	}
+	return posixlock.Covers(held, lk)
 }
 
 // posixWarmingUp reports whether this filer is still within posixLockWarmup of
