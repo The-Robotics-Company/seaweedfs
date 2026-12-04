@@ -31,6 +31,7 @@ type UploadPipeline struct {
 	readerCountCond     *sync.Cond
 	accountant          *WriteBufferAccountant
 	lastWriteChunkIndex int64 // atomic: highest LogicChunkIndex written
+	lastSaveTsNs        int64 // under chunksLock: the stamp of the last write saved
 }
 
 type SealedChunk struct {
@@ -110,6 +111,16 @@ func (up *UploadPipeline) SaveDataAt(p []byte, off int64, isSequential bool, tsN
 
 	up.chunksLock.Lock()
 	defer up.chunksLock.Unlock()
+
+	// Where the uploaded chunks of two writes overlap, the one with the later
+	// stamp wins, and equal stamps leave it to the order the uploads finish
+	// in. A write that completes a chunk seals it with the older bytes it
+	// shares, so the next write over those bytes lands in a fresh chunk and
+	// must carry a later stamp. Callers stamp a write before they hold the
+	// file handle, and a copy stamps all its pieces alike, so the stamps are
+	// made increasing here, in the order the writes land.
+	tsNs = max(tsNs, up.lastSaveTsNs+1)
+	up.lastSaveTsNs = tsNs
 
 	logicChunkIndex := LogicChunkIndex(off / up.ChunkSize)
 
