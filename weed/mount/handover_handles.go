@@ -43,7 +43,7 @@ import (
 //	                            rebuilt: read state.
 //	writebackContentError       rebuilt: bound to the per-inode flag in wfs.writebackContentErrors,
 //	                            which crosses on its own (set flags only).
-//	wfs, entryLock, remoteInstallMu, pageWrites, mirrorFile
+//	wfs, entryLock, remoteInstallMu, dlmAcquireMu, pageWrites, mirrorFile
 //	                            rebuilt: process-local; pageWrites only compares against itself.
 
 // handoverBlocker returns why fh cannot cross, or "". The caller holds fh's

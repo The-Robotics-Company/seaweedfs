@@ -95,6 +95,9 @@ type FileHandle struct {
 	// Non-nil only when -dlm is enabled and the file was opened for writing.
 	// Acquired in AcquireHandle, released in ReleaseHandle.
 	dlmLock *cluster.LiveLock
+	// dlmAcquireMu serializes the write opens that acquire dlmLock, so
+	// concurrent opens of the handle take the lock once.
+	dlmAcquireMu sync.Mutex
 
 	// remoteInstallMu serializes downloadRemoteEntry's install, which holds
 	// only the handle's shared lock and so races a second concurrent read.
