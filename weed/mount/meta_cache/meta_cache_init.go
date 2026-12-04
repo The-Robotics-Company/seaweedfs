@@ -202,10 +202,12 @@ func doEnsureVisited(ctx context.Context, mc *MetaCache, client filer_pb.FilerCl
 		}()
 
 		// reloadFromFiler wipes the cached children and reloads them from the filer.
+		var linked []*filer.Entry // the listing's hard-linked entries
 		reloadFromFiler := func() (entryCount int, snapshotTsNs int64, sections sectionBoundsCollector, err error) {
 			err = util.Retry("ReadDirAllEntries", func() error {
 				entryCount = 0
 				sections = sectionBoundsCollector{}
+				linked = nil
 				var batch []*filer.Entry // reset on retry, allow GC of previous entries
 				if err := mc.deleteFolderChildrenForRebuild(buildCtx, path); err != nil {
 					return &LocalStoreError{Path: path, Err: fmt.Errorf("clear existing entries: %w", err)}
@@ -222,6 +224,9 @@ func doEnsureVisited(ctx context.Context, mc *MetaCache, client filer_pb.FilerCl
 					}
 					sections.note(entry.Name())
 					batch = append(batch, entry)
+					if len(entry.HardLinkId) > 0 {
+						linked = append(linked, entry)
+					}
 					entryCount++
 
 					// flush by size, not isLast: hidden entries can return early
@@ -296,7 +301,7 @@ func doEnsureVisited(ctx context.Context, mc *MetaCache, client filer_pb.FilerCl
 			}
 		}
 
-		if err := mc.CompleteDirectoryBuild(context.Background(), path, snapshotTsNs, sections.bounds); err != nil {
+		if err := mc.CompleteDirectoryBuildLinked(context.Background(), path, snapshotTsNs, sections.bounds, linked); err != nil {
 			cleanupBuild("unreplayed")
 			if !errors.Is(err, ErrClosed) && !errors.Is(err, ErrDirectoryBuildDiscarded) {
 				// Otherwise completing fails only on writing the events

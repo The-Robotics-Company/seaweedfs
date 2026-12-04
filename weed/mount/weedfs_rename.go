@@ -1,6 +1,7 @@
 package mount
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 // doRename tries the streaming mux first, falling back to unary on transport errors.
@@ -430,6 +432,18 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		}
 	}
 
+	// A destination that is one name of a hard-linked file leaves the file's
+	// other names one link fewer. Its inode is resolved now: the rename takes
+	// the name off it.
+	var replacedLinkInode uint64
+	if in.Flags == RenameEmptyFlag && newEntry != nil && len(newEntry.HardLinkId) > 0 && newEntry.HardLinkCounter > 1 &&
+		(oldEntry == nil || !bytes.Equal(oldEntry.HardLinkId, newEntry.HardLinkId)) {
+		replacedLinkInode, _ = wfs.inodeToPath.GetInode(newPath)
+		if replacedLinkInode == 0 && newEntry.Attributes != nil {
+			replacedLinkInode = newEntry.Attributes.Inode
+		}
+	}
+
 	// update remote filer
 	request := &filer_pb.StreamRenameEntryRequest{
 		OldDirectory: string(oldDir),
@@ -470,6 +484,9 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		}
 		return fuse.EIO
 	}
+	if replacedLinkInode != 0 {
+		wfs.syncReplacedLinkSiblings(replacedLinkInode, newEntry, newPath)
+	}
 	wfs.inodeToPath.TouchDirectory(oldDir)
 	wfs.inodeToPath.TouchDirectory(newDir)
 	wfs.touchDirMtimeCtimeBest(oldDir)
@@ -484,6 +501,24 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 
 	return fuse.OK
 
+}
+
+// syncReplacedLinkSiblings refreshes the cached names left to the hard-linked
+// file whose name at path a rename replaced, as Unlink does for the names it
+// leaves. The rename's answer carries the moved entry alone, and the filer
+// logs the replaced name's delete apart. Where the replaced name was not
+// cached, nothing took it off the count the file's cached names read.
+func (wfs *WFS) syncReplacedLinkSiblings(inode uint64, replaced *filer_pb.Entry, path util.FullPath) {
+	hlKey := string(replaced.HardLinkId)
+	lock := wfs.hardLinkLockTable.AcquireLock("rename", hlKey, util.ExclusiveLock)
+	defer wfs.hardLinkLockTable.ReleaseLock(hlKey, lock)
+	decremented := proto.Clone(replaced).(*filer_pb.Entry)
+	decremented.HardLinkCounter--
+	if decremented.Attributes != nil {
+		now := time.Now()
+		decremented.Attributes.Ctime, decremented.Attributes.CtimeNs = now.Unix(), int32(now.Nanosecond())
+	}
+	wfs.syncHardLinkSiblings(context.Background(), inode, decremented, 0, path)
 }
 
 // lockRenamePublication takes the publication locks of both names in path
