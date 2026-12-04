@@ -119,7 +119,8 @@ func TestManagerReapsOnlyStaleLeasedSessions(t *testing.T) {
 	// Session 2: holds a lock, leased and fresh.
 	m.TryLock("b", Range{Start: 0, End: 99, Type: Write, Sid: 2, Owner: 1}, Lease{})
 	m.Renew("", Session{Sid: 2}, Lease{})
-	// Session 3: holds a lock but never renewed (no lease) — must not be reaped.
+	// Session 3: holds a lock taken just now, not renewed yet: its first
+	// keepalive is still due, so it must not be reaped.
 	m.TryLock("c", Range{Start: 0, End: 99, Type: Write, Sid: 3, Owner: 1}, Lease{})
 
 	reaped := m.ReapExpired(30 * time.Second)
@@ -134,10 +135,32 @@ func TestManagerReapsOnlyStaleLeasedSessions(t *testing.T) {
 		t.Fatal("fresh session's lock must remain")
 	}
 	if _, ok := m.byKey["c"]; !ok {
-		t.Fatal("never-renewed session must not be reaped")
+		t.Fatal("a session whose first keepalive is still due must not be reaped")
 	}
 	if _, ok := m.sessions[Session{Sid: 1}]; ok {
 		t.Fatal("reaped session's lease entry should be cleared")
+	}
+}
+
+// A mount killed before its first keepalive never renewed its session. Its
+// locks must still go once the TTL has passed since they were granted, or they
+// block every other mount until the filer restarts.
+func TestManagerReapsSessionThatDiedBeforeItsFirstKeepalive(t *testing.T) {
+	now := time.Unix(1000, 0)
+	m := NewManagerWithClock(func() time.Time { return now })
+	if _, granted, _ := m.TryLock("a", Range{Start: 0, End: 0, Type: Read, Sid: 1, Owner: 1}, Lease{}); !granted {
+		t.Fatal("lock not granted")
+	}
+	now = now.Add(10 * time.Second)
+	if reaped := m.ReapExpired(15 * time.Second); len(reaped) != 0 {
+		t.Fatalf("reaped %v within the TTL of the grant", reaped)
+	}
+	now = now.Add(10 * time.Second)
+	if reaped := m.ReapExpired(15 * time.Second); len(reaped) != 1 || reaped[0] != 1 {
+		t.Fatalf("reaped %v, want the dead session 1", reaped)
+	}
+	if _, found := m.GetLk("a", Range{Start: 0, End: 0, Type: Write, Sid: 2, Owner: 1}); found {
+		t.Fatal("the dead session's lock still blocks another session")
 	}
 }
 

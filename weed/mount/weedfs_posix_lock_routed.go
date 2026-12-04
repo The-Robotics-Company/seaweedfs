@@ -173,6 +173,9 @@ func (wfs *WFS) routedGetLk(cancel <-chan struct{}, in *fuse.LkIn, out *fuse.LkO
 	if !ok {
 		return fuse.EINVAL
 	}
+	if st := wfs.waitPosixPredecessor(cancel); st != fuse.OK {
+		return st
+	}
 	ctx, done := posixLockContext(cancel)
 	defer done()
 	resp, err := wfs.callPosixLock(ctx, key, filer_pb.PosixLockOp_GET_LK, wfs.posixRangeFromLkIn(in))
@@ -199,6 +202,9 @@ func (wfs *WFS) routedSetLk(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status {
 	if lk.Type == posixlock.Unlock {
 		return wfs.routedUnlock(key, lk)
 	}
+	if st := wfs.waitPosixPredecessor(cancel); st != fuse.OK {
+		return st
+	}
 	ctx, done := posixLockContext(cancel)
 	defer done()
 	resp, err := wfs.callPosixLock(ctx, key, filer_pb.PosixLockOp_TRY_LOCK, lk)
@@ -221,6 +227,9 @@ func (wfs *WFS) routedSetLkw(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status 
 	lk := wfs.posixRangeFromLkIn(in)
 	if lk.Type == posixlock.Unlock {
 		return wfs.routedUnlock(key, lk)
+	}
+	if st := wfs.waitPosixPredecessor(cancel); st != fuse.OK {
+		return st
 	}
 	ctx, done := posixLockContext(cancel)
 	defer done()

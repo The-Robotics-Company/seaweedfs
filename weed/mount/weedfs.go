@@ -207,6 +207,9 @@ type WFS struct {
 	posixHint         *posixLockHint     // local fcntl-lock hint for routed mode
 	posixOwn          *posixlock.Manager // mirror of locks this mount holds, re-asserted via keepalive
 	posixLostKeys     sync.Map           // keys whose lock loss was already reported, see notePosixLockLoss
+	// posixLocksReadyAt (unix ns) holds routed lock calls back until a dead
+	// predecessor's locks are reaped, see startPosixSession.
+	posixLocksReadyAt atomic.Int64
 	// routedLockWaiters counts SetLkw calls polling the filer for a routed lock.
 	routedLockWaiters atomic.Int64
 	// asyncCreates counts file creates being sent to the filer in the background.
@@ -577,6 +580,7 @@ func (wfs *WFS) StartBackgroundTasks() error {
 	go wfs.loopEvictIdleDirCache()
 	go wfs.loopProactiveFlush()
 	if wfs.crossMountLocks() {
+		wfs.startPosixSession(wfs.option.getUniqueCacheDirForRead())
 		go wfs.loopRenewPosixLeases()
 	}
 
