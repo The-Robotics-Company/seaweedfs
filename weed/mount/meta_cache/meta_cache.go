@@ -765,14 +765,33 @@ func (mc *MetaCache) entryVersionBlocksLocked(ctx context.Context, fp util.FullP
 		recordTsNs = 0
 	}
 	// A live entry reflects its own commit, even under an older listing floor.
-	if live && entry.CommitTsNs > recordTsNs {
-		recordTsNs = entry.CommitTsNs
+	if live {
+		if commitTsNs := mc.nameCommitTsNsLocked(ctx, fp, entry); commitTsNs > recordTsNs {
+			recordTsNs = commitTsNs
+		}
 	}
 	floorTsNs := mc.entryVersionFloorLocked(fp, recordTsNs)
 	if removal && !tombstone {
 		return floorTsNs > tsNs
 	}
 	return floorTsNs >= tsNs
+}
+
+// nameCommitTsNsLocked returns the commit stamp of the write that stored the
+// name at fp, entry being what the cache reads there. A hard-linked name reads
+// its file's shared record, whose stamp is that of the file's last write
+// through any of its names: a change of this name older than that, such as
+// its delete delivered after a later link from another filer, is still news
+// to the name. The group's version floor fences the shared content apart.
+func (mc *MetaCache) nameCommitTsNsLocked(ctx context.Context, fp util.FullPath, entry *filer.Entry) int64 {
+	if len(entry.HardLinkId) == 0 || mc.leveldbStore == nil {
+		return entry.CommitTsNs
+	}
+	stored, err := mc.leveldbStore.FindEntry(ctx, fp)
+	if err != nil || stored == nil {
+		return entry.CommitTsNs
+	}
+	return stored.CommitTsNs
 }
 
 // entryExistsLocked reports whether fp has a live entry, applying the same TTL
