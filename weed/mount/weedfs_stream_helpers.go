@@ -12,20 +12,29 @@ import (
 // streamCreateEntry routes a CreateEntryRequest through the streaming mux
 // if available, falling back to a unary gRPC call on transport errors.
 func (wfs *WFS) streamCreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	resp, _, err := wfs.streamCreateEntryTracked(ctx, req)
+	return resp, err
+}
+
+// streamCreateEntryTracked is streamCreateEntry that also reports whether an
+// attempt failed without the filer's verdict: that attempt may have stored the
+// entry, which a later attempt then finds.
+func (wfs *WFS) streamCreateEntryTracked(ctx context.Context, req *filer_pb.CreateEntryRequest) (resp *filer_pb.CreateEntryResponse, unanswered bool, err error) {
 	if wfs.streamMutate != nil && wfs.streamMutate.IsAvailable() {
 		resp, err := wfs.streamMutate.CreateEntry(ctx, req)
 		if err == nil || !errors.Is(err, ErrStreamTransport) {
-			return resp, err // success or application error — don't retry
+			return resp, false, err // success or application error — don't retry
 		}
 		glog.V(1).Infof("streamCreateEntry %s/%s: stream failed, falling back to unary: %v", req.Directory, req.Entry.Name, err)
+		unanswered = true
 	}
-	var resp *filer_pb.CreateEntryResponse
-	err := wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
-		var err error
-		resp, err = filer_pb.CreateEntryWithResponse(ctx, client, req)
-		return err
+	err = wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		var callErr error
+		resp, callErr = filer_pb.CreateEntryWithResponse(ctx, client, req)
+		unanswered = unanswered || callErr != nil && !filer_pb.IsFilerVerdict(callErr)
+		return callErr
 	})
-	return resp, err
+	return resp, unanswered, err
 }
 
 // streamUpdateEntry routes an UpdateEntryRequest through the streaming mux

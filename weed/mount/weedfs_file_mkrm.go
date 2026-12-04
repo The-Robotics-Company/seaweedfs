@@ -424,16 +424,21 @@ func (wfs *WFS) createRegularFile(ctx context.Context, dirFullPath util.FullPath
 		}
 	}
 	fileMode := toOsFileMode(mode)
-	now := time.Now().Unix()
+	created := time.Now()
+	now := created.Unix()
 	inode = wfs.inodeToPath.AllocateInode(entryFullPath, now)
 
 	newEntry = &filer_pb.Entry{
 		Name:        name,
 		IsDirectory: false,
 		Attributes: &filer_pb.FuseAttributes{
+			// The nanoseconds tell this create from another mount's of the
+			// same name in the same second (createExclusiveEntry).
 			Mtime:    now,
+			MtimeNs:  int32(created.Nanosecond()),
 			Crtime:   now,
 			Ctime:    now,
+			CtimeNs:  int32(created.Nanosecond()),
 			FileMode: uint32(fileMode),
 			Uid:      uid,
 			Gid:      gid,
@@ -485,7 +490,7 @@ func (wfs *WFS) createRegularFile(ctx context.Context, dirFullPath util.FullPath
 	}
 
 	glog.V(1).Infof("createFile: %s", entryFullPath)
-	resp, err := wfs.streamCreateEntry(context.Background(), request)
+	resp, err := wfs.createExclusiveEntry(context.Background(), request)
 	if err != nil {
 		glog.V(0).Infof("createFile %s: %v", entryFullPath, err)
 	} else {

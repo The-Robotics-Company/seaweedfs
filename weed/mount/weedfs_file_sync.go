@@ -550,6 +550,17 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 			mayStore = mayStore || callErr != nil && !filer_pb.IsFilerVerdict(callErr)
 			return callErr
 		})
+		// An attempt the filer never answered may have stored this request,
+		// which then refuses the retry: the publication took effect.
+		var stored *filer_pb.Entry
+		looked := false
+		if mayStore && errors.Is(err, filer_pb.ErrPreconditionFailed) {
+			stored, looked = wfs.lookupRefusedEntry(ctx, request.Directory, request.Entry.Name), true
+			if storedAsSent(stored, request.Entry) {
+				glog.V(0).Infof("content flush %s/%s: stored by an attempt whose reply was lost", request.Directory, request.Entry.Name)
+				resp, err = storedEntryResponse(request.Directory, stored, base == nil), nil
+			}
+		}
 		if err == nil && request.Entry != sent {
 			merged = proto.Clone(request.Entry).(*filer_pb.Entry)
 			wfs.mapPbIdFromFilerToLocal(merged)
@@ -557,7 +568,9 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		if err == nil || base == nil || attempt >= maxContentFlushMerges || !errors.Is(err, filer_pb.ErrPreconditionFailed) {
 			return resp, merged, err
 		}
-		stored := wfs.lookupRefusedEntry(ctx, request.Directory, request.Entry.Name)
+		if !looked {
+			stored = wfs.lookupRefusedEntry(ctx, request.Directory, request.Entry.Name)
+		}
 		if stored == nil {
 			return resp, nil, err
 		}
