@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"hash/fnv"
 	"math/rand/v2"
 	"sync"
 	"time"
@@ -83,6 +84,23 @@ func (h *posixLockHint) drop(inode, owner uint64) {
 			delete(h.m, inode)
 		}
 	}
+}
+
+// posixKeyStripes orders this mount's lock calls on a key against its
+// re-assertion of the key's locks. A re-assertion replaces the session's locks
+// on the key at the owner filer with the mirror's, so the mirror it sends must
+// be the session's state at the owner when the owner applies it: a lock granted
+// or released between the snapshot and its arrival would be undone, and a lock
+// granted to one process of this mount dropped while that process still holds
+// it, so the next process gets it too. Lock calls hold their key's stripe
+// shared across the RPC and the mirror update; a re-assertion holds it
+// exclusively across reading the mirror and the RPC.
+type posixKeyStripes [64]sync.RWMutex
+
+func (s *posixKeyStripes) forKey(key string) *sync.RWMutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(key))
+	return &s[h.Sum32()%uint32(len(s))]
 }
 
 // posixLockKeyForInode resolves a FUSE inode to its cluster-stable lock identity:
@@ -201,16 +219,32 @@ func (wfs *WFS) routedSetLk(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status {
 	}
 	ctx, done := posixLockContext(cancel)
 	defer done()
-	resp, err := wfs.callPosixLock(ctx, key, filer_pb.PosixLockOp_TRY_LOCK, lk)
+	granted, err := wfs.tryRoutedLock(ctx, key, in.NodeId, lk)
 	if err != nil {
 		glog.Warningf("routed SetLk %s: %v", key, err)
 		return fuse.EIO
 	}
-	if !resp.GetGranted() {
+	if !granted {
 		return fuse.EAGAIN
 	}
-	wfs.recordPosixGrant(key, in.NodeId, lk)
 	return fuse.OK
+}
+
+// tryRoutedLock asks the key's owner filer for lk once and records a grant,
+// holding the key's stripe so a re-assertion sees the grant or neither.
+func (wfs *WFS) tryRoutedLock(ctx context.Context, key string, inode uint64, lk posixlock.Range) (bool, error) {
+	mu := wfs.posixKeyMu.forKey(key)
+	mu.RLock()
+	defer mu.RUnlock()
+	resp, err := wfs.callPosixLock(ctx, key, filer_pb.PosixLockOp_TRY_LOCK, lk)
+	if err != nil {
+		return false, err
+	}
+	if !resp.GetGranted() {
+		return false, nil
+	}
+	wfs.recordPosixGrant(key, inode, lk)
+	return true, nil
 }
 
 func (wfs *WFS) routedSetLkw(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status {
@@ -226,17 +260,9 @@ func (wfs *WFS) routedSetLkw(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status 
 	defer done()
 	wfs.routedLockWaiters.Add(1)
 	defer wfs.routedLockWaiters.Add(-1)
-	status := posixPollAcquire(cancel, func() (bool, error) {
-		resp, err := wfs.callPosixLock(ctx, key, filer_pb.PosixLockOp_TRY_LOCK, lk)
-		if err != nil {
-			return false, err
-		}
-		return resp.GetGranted(), nil
+	return posixPollAcquire(cancel, func() (bool, error) {
+		return wfs.tryRoutedLock(ctx, key, in.NodeId, lk)
 	})
-	if status == fuse.OK {
-		wfs.recordPosixGrant(key, in.NodeId, lk)
-	}
-	return status
 }
 
 // recordPosixGrant notes a newly granted lock: the flush hint (fcntl only) and
@@ -250,6 +276,9 @@ func (wfs *WFS) recordPosixGrant(key string, inode uint64, lk posixlock.Range) {
 }
 
 func (wfs *WFS) routedUnlock(key string, lk posixlock.Range) fuse.Status {
+	mu := wfs.posixKeyMu.forKey(key)
+	mu.RLock()
+	defer mu.RUnlock()
 	// Drop the range from the mirror first so a keepalive re-assertion can't
 	// resurrect it; if the RPC below fails, the next re-assertion reconciles the
 	// owner to this (released) state anyway.
@@ -307,6 +336,9 @@ func (wfs *WFS) routedReleasePosixOwner(inode, owner uint64) bool {
 	if !ok {
 		return false
 	}
+	mu := wfs.posixKeyMu.forKey(key)
+	mu.RLock()
+	defer mu.RUnlock()
 	wfs.posixOwn.ReleasePosixOwner(key, posixlock.Session{Sid: wfs.posixSid}, owner)
 	ctx, cancel := context.WithTimeout(context.Background(), posixLockReleaseTimeout)
 	defer cancel()
@@ -326,6 +358,9 @@ func (wfs *WFS) routedReleaseFlockOwner(inode, owner uint64) {
 	if !ok {
 		return
 	}
+	mu := wfs.posixKeyMu.forKey(key)
+	mu.RLock()
+	defer mu.RUnlock()
 	wfs.posixOwn.ReleaseFlockOwner(key, posixlock.Session{Sid: wfs.posixSid}, owner)
 	ctx, cancel := context.WithTimeout(context.Background(), posixLockReleaseTimeout)
 	defer cancel()
@@ -431,35 +466,52 @@ func (wfs *WFS) loopRenewPosixLeases() {
 	ticker := time.NewTicker(posixKeepaliveInterval)
 	defer ticker.Stop()
 	for range ticker.C {
-		held := wfs.posixOwn.Snapshot()
-		var wg sync.WaitGroup
-		sem := make(chan struct{}, posixKeepaliveConcurrency)
-		for key, locks := range held {
-			wg.Add(1)
-			sem <- struct{}{}
-			go func() {
-				defer wg.Done()
-				defer func() { <-sem }()
-				// Bound each re-assertion so a stuck filer can't block wg.Wait and
-				// stall the whole tick, which would let other keys' leases expire
-				// and get reaped.
-				ctx, cancel := context.WithTimeout(context.Background(), posixLockReleaseTimeout)
-				defer cancel()
-				lost, err := wfs.callPosixReassert(ctx, key, locks)
-				if err != nil {
-					glog.V(2).Infof("posix reassert %s: %v", key, err)
-					return
-				}
-				wfs.notePosixLockLoss(key, lost)
-			}()
-		}
-		wg.Wait()
-		// Forget losses on keys this mount no longer holds locks on.
-		wfs.posixLostKeys.Range(func(key, _ any) bool {
-			if _, stillHeld := held[key.(string)]; !stillHeld {
-				wfs.posixLostKeys.Delete(key)
-			}
-			return true
-		})
+		wfs.renewPosixLeases()
 	}
+}
+
+// renewPosixLeases re-asserts every key's held locks once.
+func (wfs *WFS) renewPosixLeases() {
+	held := wfs.posixOwn.Snapshot()
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, posixKeepaliveConcurrency)
+	for key := range held {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			wfs.reassertPosixKey(key)
+		}()
+	}
+	wg.Wait()
+	// Forget losses on keys this mount no longer holds locks on.
+	wfs.posixLostKeys.Range(func(key, _ any) bool {
+		if _, stillHeld := held[key.(string)]; !stillHeld {
+			wfs.posixLostKeys.Delete(key)
+		}
+		return true
+	})
+}
+
+// reassertPosixKey re-asserts this mount's locks on key as they are now, with
+// no lock call on key in flight, see posixKeyStripes.
+func (wfs *WFS) reassertPosixKey(key string) {
+	mu := wfs.posixKeyMu.forKey(key)
+	mu.Lock()
+	defer mu.Unlock()
+	locks := wfs.posixOwn.KeyLocks(key)
+	if len(locks) == 0 {
+		return
+	}
+	// Bound each re-assertion so a stuck filer can't block the tick, which
+	// would let other keys' leases expire and get reaped.
+	ctx, cancel := context.WithTimeout(context.Background(), posixLockReleaseTimeout)
+	defer cancel()
+	lost, err := wfs.callPosixReassert(ctx, key, locks)
+	if err != nil {
+		glog.V(2).Infof("posix reassert %s: %v", key, err)
+		return
+	}
+	wfs.notePosixLockLoss(key, lost)
 }
