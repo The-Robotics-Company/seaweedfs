@@ -107,9 +107,17 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 // last open closes, and that open, the waiting one, never completes.
 // Use the filer path as the lock key since inode numbers are assigned
 // per-mount and differ across mount instances.
+//
+// The wait, for the slot or for another mount's lock, ends with EINTR when ctx
+// is done: the open was interrupted, and an open stuck behind another mount's
+// writer must stay killable.
 func (wfs *WFS) acquireHandleDLM(ctx context.Context, fh *FileHandle, path util.FullPath) fuse.Status {
-	fh.dlmAcquireMu.Lock()
-	defer fh.dlmAcquireMu.Unlock()
+	select {
+	case fh.dlmAcquire <- struct{}{}:
+	case <-ctx.Done():
+		return fuse.EINTR
+	}
+	defer func() { <-fh.dlmAcquire }()
 	fhActiveLock := wfs.fhLockTable.AcquireLock("acquireHandleDLM", fh.fh, util.ExclusiveLock)
 	held := fh.dlmLock != nil
 	wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
@@ -117,10 +125,14 @@ func (wfs *WFS) acquireHandleDLM(ctx context.Context, fh *FileHandle, path util.
 		return fuse.OK
 	}
 	owner := fmt.Sprintf("mount-%d", wfs.signature)
-	dlmLock := wfs.lockClient.NewBlockingLongLivedLock(string(path), owner, lock_manager.LiveLockTTL)
-	if dlmLock == nil {
+	dlmLock, err := wfs.lockClient.NewBlockingLongLivedLockContext(ctx, string(path), owner, lock_manager.LiveLockTTL, 0)
+	if err != nil {
+		if ctx.Err() != nil {
+			return fuse.EINTR
+		}
 		// No lock server is reachable: proceeding would silently drop
 		// cross-mount write serialization, so fail the open instead.
+		glog.Warningf("create lock %s: %v", path, err)
 		return fuse.Status(syscall.EAGAIN)
 	}
 	fhActiveLock = wfs.fhLockTable.AcquireLock("acquireHandleDLM", fh.fh, util.ExclusiveLock)

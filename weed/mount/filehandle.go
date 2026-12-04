@@ -95,9 +95,10 @@ type FileHandle struct {
 	// Non-nil only when -dlm is enabled and the file was opened for writing.
 	// Acquired in AcquireHandle, released in ReleaseHandle.
 	dlmLock *cluster.LiveLock
-	// dlmAcquireMu serializes the write opens that acquire dlmLock, so
-	// concurrent opens of the handle take the lock once.
-	dlmAcquireMu sync.Mutex
+	// dlmAcquire, a one-slot semaphore, serializes the write opens that
+	// acquire dlmLock, so concurrent opens of the handle take the lock once;
+	// an open waiting for the slot still honors its interrupt.
+	dlmAcquire chan struct{}
 
 	// remoteInstallMu serializes downloadRemoteEntry's install, which holds
 	// only the handle's shared lock and so races a second concurrent read.
@@ -114,6 +115,8 @@ func newFileHandle(wfs *WFS, handleId FileHandleId, inode uint64, entry *filer_p
 		fhs:     map[FileHandleId]bool{handleId: false},
 		inode:   inode,
 		wfs:     wfs,
+
+		dlmAcquire: make(chan struct{}, 1),
 	}
 	// dirtyPages: newContinuousDirtyPages(file, writeOnly),
 	fh.dirtyPages = newPageWriter(fh, wfs.option.ChunkSizeLimit)

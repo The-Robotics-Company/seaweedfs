@@ -109,3 +109,56 @@ func TestConcurrentWriteOpensShareDLM(t *testing.T) {
 		t.Errorf("lock still held by %q after the last close", owner)
 	}
 }
+
+// A write open waiting for another mount's distributed lock, and one queued
+// behind it on the same handle, each end with EINTR when interrupted, so a
+// process blocked in open stays killable.
+func TestWriteOpenWaitingForDLMHonorsInterrupt(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	filer := &dlmOpenFiler{lm: lock_manager.NewLockManager(), firstLock: make(chan struct{}), gate: make(chan struct{})}
+	close(filer.gate)
+	if _, _, _, _, _, err := filer.lm.Lock("/dir/file", time.Now().Add(time.Hour).UnixNano(), "", "mount-other"); err != nil {
+		t.Fatal(err)
+	}
+	startFakeFiler(t, wfs, filer)
+	wfs.lockClient = cluster.NewLockClient(wfs.option.GrpcDialOption, wfs.option.FilerAddresses[0])
+	wfs.lockClient.SetRing([]pb.ServerAddress{wfs.option.FilerAddresses[0]}, 1)
+
+	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/file"), time.Now().Unix(), false, false, 0, false)
+	open := func(ctx context.Context) <-chan fuse.Status {
+		done := make(chan fuse.Status, 1)
+		go func() {
+			_, _, status := wfs.AcquireHandle(ctx, inode, syscall.O_RDWR, 0, 0)
+			done <- status
+		}()
+		return done
+	}
+	expectEINTR := func(name string, done <-chan fuse.Status) {
+		t.Helper()
+		select {
+		case status := <-done:
+			if status != fuse.EINTR {
+				t.Fatalf("%s: interrupted open = %v, want EINTR", name, status)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: interrupted open still waiting for the lock", name)
+		}
+	}
+
+	waitingCtx, interruptWaiting := context.WithCancel(context.Background())
+	defer interruptWaiting()
+	waiting := open(waitingCtx)
+	<-filer.firstLock
+	queuedCtx, interruptQueued := context.WithCancel(context.Background())
+	defer interruptQueued()
+	queued := open(queuedCtx)
+	time.Sleep(200 * time.Millisecond)
+
+	interruptQueued()
+	expectEINTR("queued open", queued)
+	interruptWaiting()
+	expectEINTR("waiting open", waiting)
+	if _, found := wfs.fhMap.FindFileHandle(inode); found {
+		t.Error("interrupted opens left the handle open")
+	}
+}
