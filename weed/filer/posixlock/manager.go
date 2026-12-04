@@ -499,3 +499,14 @@ func setHasSession(s *Set, ss Session) bool {
 	}
 	return false
 }
+
+// OwnerLocks returns the locks lk's owner holds on key in lk's namespace.
+func (m *Manager) OwnerLocks(key string, lk Range) []Range {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := m.live(key)
+	if s == nil {
+		return nil
+	}
+	return s.OwnerLocks(lk)
+}

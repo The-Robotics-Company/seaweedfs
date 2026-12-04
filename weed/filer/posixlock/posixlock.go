@@ -229,3 +229,42 @@ func (s *Set) Locks() []Range { return s.locks }
 // Empty reports whether no locks are held, so the caller can drop the inode's
 // entry from its table.
 func (s *Set) Empty() bool { return len(s.locks) == 0 }
+
+// Covers reports whether locks lk's owner holds in held, in lk's namespace,
+// span every byte of lk with a type at least as strong: a write lock covers a
+// read or write request, a read lock only a read one. Such a request only
+// narrows or downgrades what the owner already holds, so it cannot conflict
+// with any other owner's lock that the holdings did not already exclude.
+func Covers(held []Range, lk Range) bool {
+	var mine []Range
+	for _, h := range held {
+		if h.sameOwner(lk) && h.IsFlock == lk.IsFlock && (h.Type == Write || h.Type == lk.Type) {
+			mine = append(mine, h)
+		}
+	}
+	sort.Slice(mine, func(i, j int) bool { return mine[i].Start < mine[j].Start })
+	next := lk.Start // first byte of lk not yet covered
+	for _, h := range mine {
+		if h.Start > next {
+			return false
+		}
+		if h.End >= lk.End {
+			return true
+		}
+		if h.End >= next {
+			next = h.End + 1 // h.End < lk.End <= MaxUint64, so no wrap
+		}
+	}
+	return false
+}
+
+// OwnerLocks returns the locks lk's owner holds in lk's namespace.
+func (s *Set) OwnerLocks(lk Range) []Range {
+	var out []Range
+	for _, h := range s.locks {
+		if h.sameOwner(lk) && h.IsFlock == lk.IsFlock {
+			out = append(out, h)
+		}
+	}
+	return out
+}

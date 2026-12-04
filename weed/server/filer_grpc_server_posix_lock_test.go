@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"testing"
 	"time"
@@ -174,5 +175,146 @@ func TestPosixLockWarmupDefersGrants(t *testing.T) {
 	fs.posixLockReadyAt.Store(time.Now().Add(-2 * posixLockWarmup).UnixNano())
 	if r := posixOp(t, fs, filer_pb.PosixLockOp_TRY_LOCK, pbLock(0, 99, posixlock.Write, 1, 1, 7, false)); !r.Granted {
 		t.Fatal("grant should succeed after warm-up")
+	}
+}
+
+// A fresh owner defers grants it cannot confirm, but a request that only
+// narrows or downgrades its owner's own locks must not wait: SQLite fails a
+// refused EXCLUSIVE-to-SHARED downgrade with SQLITE_IOERR_RDLOCK.
+func TestPosixLockWarmupGrantsOwnDowngrade(t *testing.T) {
+	const key = "s3.fuse.lock:/x"
+	try := func(fs *FilerServer, lk *filer_pb.PosixLockRange, held ...*filer_pb.PosixLockRange) *filer_pb.PosixLockResponse {
+		t.Helper()
+		resp, err := fs.PosixLock(context.Background(), &filer_pb.PosixLockRequest{Key: key, Op: filer_pb.PosixLockOp_TRY_LOCK, Lock: lk, Locks: held})
+		if err != nil {
+			t.Fatalf("TRY_LOCK: %v", err)
+		}
+		return resp
+	}
+
+	t.Run("holdings sent with the request", func(t *testing.T) {
+		fs := newPosixTestServer(t)
+		fs.posixLockReadyAt.Store(time.Now().UnixNano()) // warming up, table empty
+		exclusive := pbLock(0, 99, posixlock.Write, 1, 1, 7, false)
+		if r := try(fs, pbLock(0, 99, posixlock.Read, 1, 1, 7, false), exclusive); !r.Granted {
+			t.Fatalf("downgrade of the owner's own write lock deferred: %+v", r)
+		}
+		if r := try(fs, pbLock(10, 20, posixlock.Write, 1, 1, 7, false), exclusive); !r.Granted {
+			t.Fatalf("narrowing of the owner's own write lock deferred: %+v", r)
+		}
+		// Upgrades, widenings and other owners' holdings still wait.
+		if r := try(fs, pbLock(200, 299, posixlock.Write, 1, 1, 7, false), pbLock(200, 299, posixlock.Read, 1, 1, 7, false)); r.Granted {
+			t.Fatal("read-to-write upgrade granted during warm-up")
+		}
+		if r := try(fs, pbLock(300, 400, posixlock.Read, 1, 1, 7, false), pbLock(300, 399, posixlock.Write, 1, 1, 7, false)); r.Granted {
+			t.Fatal("widening granted during warm-up")
+		}
+		if r := try(fs, pbLock(500, 599, posixlock.Read, 1, 1, 7, false), pbLock(500, 599, posixlock.Write, 1, 2, 7, false)); r.Granted {
+			t.Fatal("another owner's holdings granted a request during warm-up")
+		}
+		if r := try(fs, pbLock(600, 699, posixlock.Read, 1, 1, 7, false), pbLock(600, 699, posixlock.Write, 2, 1, 7, false)); r.Granted {
+			t.Fatal("another session's holdings granted a request during warm-up")
+		}
+	})
+
+	t.Run("holdings in the owner's table", func(t *testing.T) {
+		fs := newPosixTestServer(t)
+		if r := try(fs, pbLock(0, 99, posixlock.Write, 1, 1, 7, false)); !r.Granted {
+			t.Fatal("first lock should be granted")
+		}
+		fs.posixLockReadyAt.Store(time.Now().UnixNano())
+		if r := try(fs, pbLock(0, 99, posixlock.Read, 1, 1, 7, false)); !r.Granted {
+			t.Fatalf("downgrade of a lock in the table deferred: %+v", r)
+		}
+	})
+
+	t.Run("a known conflict still wins", func(t *testing.T) {
+		fs := newPosixTestServer(t)
+		if _, granted, err := fs.posixLocks.TryLock(key, posixlock.Range{Start: 0, End: 99, Type: posixlock.Write, Sid: 9, Owner: 1, Pid: 5}, posixlock.Lease{}); err != nil || !granted {
+			t.Fatalf("seed lock: granted=%v err=%v", granted, err)
+		}
+		fs.posixLockReadyAt.Store(time.Now().UnixNano())
+		if r := try(fs, pbLock(0, 99, posixlock.Read, 1, 1, 7, false), pbLock(0, 99, posixlock.Write, 1, 1, 7, false)); r.Granted || !r.HasConflict {
+			t.Fatalf("a falsely claimed lock overrode a known conflict: %+v", r)
+		}
+	})
+}
+
+// An unlock is never deferred, during warm-up or otherwise.
+func TestPosixLockWarmupNeverDefersUnlock(t *testing.T) {
+	fs := newPosixTestServer(t)
+	if r := posixOp(t, fs, filer_pb.PosixLockOp_TRY_LOCK, pbLock(0, 99, posixlock.Write, 1, 1, 7, false)); !r.Granted {
+		t.Fatal("first lock should be granted")
+	}
+	fs.posixLockReadyAt.Store(time.Now().UnixNano())
+	posixOp(t, fs, filer_pb.PosixLockOp_UNLOCK, pbLock(0, 99, posixlock.Unlock, 1, 1, 7, false))
+	if _, held := fs.posixLocks.GetLk("s3.fuse.lock:/x", posixlock.Range{Start: 0, End: 99, Type: posixlock.Write, Sid: 2, Owner: 1}); held {
+		t.Fatal("unlock during warm-up left the lock held")
+	}
+}
+
+// The failure seen in qual-repro-sqlite: the filer owning a database's lock is
+// killed, the ring drops it, and its successor cannot reach it to confirm the
+// key is free. Within the cooling window it defers what it cannot confirm, but
+// SQLite's downgrade of its own EXCLUSIVE lock after a commit must still be
+// granted, or the commit fails with SQLITE_IOERR_RDLOCK.
+func TestPosixLockCoolingAfterOwnerDeathGrantsOwnDowngrade(t *testing.T) {
+	gone, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	deadPort := gone.Addr().(*net.TCPAddr).Port
+	if err := gone.Close(); err != nil { // the killed owner: connections are refused
+		t.Fatalf("close: %v", err)
+	}
+	dead := pb.NewServerAddressWithGrpcPort(fmt.Sprintf("127.0.0.1:%d", deadPort), deadPort)
+	self := pb.ServerAddress("127.0.0.1:1")
+
+	fs := newPosixTestServer(t)
+	withRing(fs, self, self, dead)
+	fs.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	var key string
+	for i := 0; i < 1000 && key == ""; i++ {
+		if k := fmt.Sprintf("s3.fuse.lock:/db-%d", i); fs.filer.Dlm.LockRing.GetPrimary(k) == dead {
+			key = k
+		}
+	}
+	if key == "" {
+		t.Fatal("no key owned by the filer about to die")
+	}
+	fs.filer.Dlm.LockRing.SetSnapshot([]pb.ServerAddress{self}, 2) // the ring drops the dead owner
+	if got := fs.filer.Dlm.LockRing.PriorOwner(key); got != dead {
+		t.Fatalf("PriorOwner(%s) = %q, want the dead owner %q", key, got, dead)
+	}
+
+	try := func(lk *filer_pb.PosixLockRange, held ...*filer_pb.PosixLockRange) *filer_pb.PosixLockResponse {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		resp, err := fs.PosixLock(ctx, &filer_pb.PosixLockRequest{Key: key, Op: filer_pb.PosixLockOp_TRY_LOCK, Lock: lk, Locks: held})
+		if err != nil {
+			t.Fatalf("TRY_LOCK: %v", err)
+		}
+		return resp
+	}
+	exclusive := pbLock(2, 511, posixlock.Write, 1, 1, 7, false)
+	// A new lock the successor cannot confirm is deferred, as before.
+	if r := try(pbLock(600, 600, posixlock.Write, 1, 1, 7, false)); r.Granted || r.HasConflict {
+		t.Fatalf("an unconfirmable new lock should be deferred during cooling: %+v", r)
+	}
+	// The writer's own downgrade is granted at once.
+	if r := try(pbLock(2, 511, posixlock.Read, 1, 1, 7, false), exclusive); !r.Granted {
+		t.Fatalf("downgrade of the owner's own EXCLUSIVE lock deferred during cooling: %+v", r)
+	}
+	// Unlock is never deferred.
+	posixOp := func(op filer_pb.PosixLockOp, lk *filer_pb.PosixLockRange) {
+		t.Helper()
+		if _, err := fs.PosixLock(context.Background(), &filer_pb.PosixLockRequest{Key: key, Op: op, Lock: lk}); err != nil {
+			t.Fatalf("%v: %v", op, err)
+		}
+	}
+	posixOp(filer_pb.PosixLockOp_UNLOCK, pbLock(2, 511, posixlock.Unlock, 1, 1, 7, false))
+	if _, held := fs.posixLocks.GetLk(key, posixlock.Range{Start: 2, End: 511, Type: posixlock.Write, Sid: 2, Owner: 1}); held {
+		t.Fatal("unlock during cooling left the lock held")
 	}
 }
