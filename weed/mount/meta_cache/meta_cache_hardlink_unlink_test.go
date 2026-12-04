@@ -164,7 +164,7 @@ func TestListingReplacesAnOlderLinkRecord(t *testing.T) {
 
 // A name in a directory this mount never listed is not cached, and its delete
 // lowers the count all the same: the file's names in listed directories read
-// it. A name missing from a listed directory was taken off when it went.
+// it.
 func TestUnlinkInAnUncachedDirectoryLowersTheCount(t *testing.T) {
 	cached := map[util.FullPath]bool{"/": true, "/d": true}
 	mc, _, _, _ := newTestMetaCache(t, cached)
@@ -181,6 +181,27 @@ func TestUnlinkInAnUncachedDirectoryLowersTheCount(t *testing.T) {
 	}
 	unlink("/e", 200, hardLinkName("file-1", "c", 3))
 	wantLinks(t, mc, 2, "/d/a", "/d/b")
-	unlink("/d", 300, hardLinkName("file-1", "x", 2))
+}
+
+// A listed directory can miss a name its file still counts: the listing ran
+// before the name was made and the create never reached this mount. Its
+// delete lowers the count all the same. A name this mount removed itself left
+// a tombstone that keeps a late delete from taking it off twice.
+func TestUnlinkOfANameMissingFromACachedDirectory(t *testing.T) {
+	mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true})
+	defer mc.Shutdown()
+	buildListing(t, mc, 100, hardLinkName("file-1", "a", 4), hardLinkName("file-1", "b", 4))
+
+	applyEvent(t, mc, 200, hardLinkName("file-1", "c", 4), nil)
+	wantLinks(t, mc, 3, "/d/a", "/d/b")
+
+	// this mount's rename of x over d, then of x on to e, applied from their
+	// answers before the filer's log brings the delete of d
+	applyEvent(t, mc, 300, nil, hardLinkName("file-1", "d", 3))
+	applyEvent(t, mc, 301, nil, hardLinkName("file-2", "x", 1))
+	applyEvent(t, mc, 400, &filer_pb.Entry{Name: "x"}, hardLinkName("file-2", "d", 1))
+	wantLinks(t, mc, 2, "/d/a", "/d/b")
+	applyEvent(t, mc, 500, &filer_pb.Entry{Name: "d"}, hardLinkName("file-2", "e", 1))
+	applyEvent(t, mc, 401, hardLinkName("file-1", "d", 3), nil)
 	wantLinks(t, mc, 2, "/d/a", "/d/b")
 }

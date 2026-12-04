@@ -250,12 +250,12 @@ func (mc *MetaCache) atomicUpdateEntryFromFilerLocked(ctx context.Context, oldPa
 		}
 	}
 	if newEntry == nil && len(unlinked) > 0 && oldPath != "" {
-		// The name counts in the cache while it is stored there, or while its
-		// directory is not cached: such a name is never stored, and nothing
-		// here took it off. A cached directory without it had it replaced or
-		// removed already, the count with it.
-		oldDir, _ := oldPath.DirAndName()
-		if entry != nil && string(entry.HardLinkId) == string(unlinked) || entry == nil && !mc.isCachedFn(util.FullPath(oldDir)) {
+		// The name counts in the cache unless another file took it: a name
+		// not stored here, in a directory not cached or one whose listing
+		// missed it, was not taken off either. A removal this cache applied
+		// itself left the name a tombstone at least as new as the event, which
+		// gated oldPath out above, and the count a floor as new.
+		if entry == nil || string(entry.HardLinkId) == string(unlinked) {
 			mc.dropUnlinkedNameLocked(ctx, unlinked, versionTsNs)
 		}
 	}
