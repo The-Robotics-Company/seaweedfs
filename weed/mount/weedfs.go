@@ -206,6 +206,7 @@ type WFS struct {
 	posixSid          uint64             // this mount's session id, for routed-lock owner identity
 	posixHint         *posixLockHint     // local fcntl-lock hint for routed mode
 	posixOwn          *posixlock.Manager // mirror of locks this mount holds, re-asserted via keepalive
+	posixKeyMu        posixKeyStripes    // orders lock calls on a key against its re-assertion
 	posixLostKeys     sync.Map           // keys whose lock loss was already reported, see notePosixLockLoss
 	// posixLocksReadyAt (unix ns) holds routed lock calls back until a dead
 	// predecessor's locks are reaped, see startPosixSession.

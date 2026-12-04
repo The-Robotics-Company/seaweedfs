@@ -222,6 +222,17 @@ func (m *Manager) Snapshot() map[string][]Range {
 	return out
 }
 
+// KeyLocks returns a copy of the locks held on key. A mount calls it to
+// re-assert one key's locks; the filer never does.
+func (m *Manager) KeyLocks(key string) []Range {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s := m.byKey[key]; s != nil {
+		return append([]Range(nil), s.locks...)
+	}
+	return nil
+}
+
 // Reassert rebuilds session ss's locks on key from the client's authoritative
 // list, renewing the lease. It replaces ss's existing locks on the key, then
 // re-acquires each asserted lock as ss — arbitrating against other sessions so
