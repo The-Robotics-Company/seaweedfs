@@ -4,13 +4,18 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -621,4 +626,87 @@ func waitForBlockedCopyFileRange(t *testing.T, n int) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatalf("%d CopyFileRange calls never blocked on a handle lock", n)
+}
+
+// A copy writes its range a buffer at a time. When one piece completes a chunk
+// that older dirty bytes had partly filled, that chunk seals and uploads with
+// the older bytes, and the next piece writes over them in a fresh chunk at the
+// same index. The two uploads overlap, and the stored bytes that win are those
+// of the newer stamp, or of the chunk attached last when the stamps are equal:
+// uploads finish in any order, so the next piece must carry the later stamp.
+func TestStreamingCopyStampsEachPieceAfterTheLast(t *testing.T) {
+	wfs := newCopyRangeTestWFS()
+	wfs.option.ConcurrentWriters = 4
+	wfs.concurrentWriters = util.NewLimitedConcurrentExecutor(4)
+	srcInode := wfs.inodeToPath.Lookup(util.FullPath("/src.txt"), 1, false, false, 0, true)
+	dstInode := wfs.inodeToPath.Lookup(util.FullPath("/dst.txt"), 1, false, false, 0, true)
+	srcHandle, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, srcInode, &filer_pb.Entry{
+		Name:       "src.txt",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, FileSize: 1536, Inode: srcInode},
+		Content:    bytes.Repeat([]byte{'n'}, 1536),
+	}, 0, 0)
+	dstHandle, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, dstInode, &filer_pb.Entry{
+		Name:       "dst.txt",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, FileSize: 2048, Inode: dstInode},
+	}, 0, 0)
+	t.Cleanup(dstHandle.dirtyPages.Destroy)
+
+	var mu sync.Mutex
+	var saved []*filer_pb.FileChunk
+	stored := map[string][]byte{}
+	dstHandle.dirtyPages.randomWriter.(*ChunkedDirtyPages).saveDataAsChunk = func(util.FullPath) filer.SaveDataAsChunkFunctionType {
+		return func(r io.Reader, _ string, offset, tsNs int64, _ uint64) (*filer_pb.FileChunk, error) {
+			data, err := io.ReadAll(r)
+			if err != nil {
+				return nil, err
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			chunk := &filer_pb.FileChunk{FileId: fmt.Sprintf("1,%x", len(saved)+1), Offset: offset, Size: uint64(len(data)), ModifiedTsNs: tsNs}
+			saved = append(saved, chunk)
+			stored[chunk.FileId] = data
+			return chunk, nil
+		}
+	}
+
+	// Older bytes in the second chunk's tail, still dirty.
+	if _, err := dstHandle.dirtyPages.AddPage(1536, bytes.Repeat([]byte{'o'}, 512), false, time.Now().Add(-time.Second).UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+	// Chunks and the copy buffer are 1024 bytes: the first piece fills
+	// [512,1536) and completes the second chunk, the next one fills [1536,2048).
+	written, status := wfs.CopyFileRange(make(chan struct{}), &fuse.CopyFileRangeIn{
+		FhIn:   uint64(srcHandle.fh),
+		FhOut:  uint64(dstHandle.fh),
+		OffOut: 512,
+		Len:    1536,
+	})
+	if status != fuse.OK || written != 1536 {
+		t.Fatalf("CopyFileRange = %d, %v; want 1536, OK", written, status)
+	}
+	if err := dstHandle.dirtyPages.FlushData(); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := bytes.Repeat([]byte{'n'}, 1536)
+	for _, order := range []string{"saved", "reversed"} {
+		chunks := slices.Clone(saved)
+		if order == "reversed" {
+			slices.Reverse(chunks)
+		}
+		views, err := filer.ViewFromChunks(context.Background(), nil, chunks, 0, 2048)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := make([]byte, 2048)
+		for v := views.Front(); v != nil; v = v.Next {
+			cv := v.Value
+			copy(got[cv.ViewOffset:], stored[cv.FileId][cv.OffsetInChunk:cv.OffsetInChunk+int64(cv.ViewSize)])
+		}
+		if !bytes.Equal(got[512:], want) {
+			t.Errorf("chunks attached in %s order: [512,2048) holds %q, want the copied bytes; chunks %v", order, bytes.TrimLeft(got[512:], "n"), chunks)
+		}
+	}
 }
