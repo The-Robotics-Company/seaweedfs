@@ -12,7 +12,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 // streamMutateConcurrency bounds the number of in-flight mutations processed
@@ -121,6 +123,12 @@ func (fs *FilerServer) handleStreamMutateRequest(ss *syncStream, req *filer_pb.S
 		if resp.Error != "" {
 			out.Error = resp.Error
 			out.Errno = int32(syscall.EIO)
+			if status.Code(createErr) == codes.Unavailable {
+				// A filer the create needed was unreachable: the path's write
+				// owner, restarting or not yet replaced in the ring. EAGAIN lets
+				// the client retry it, which a bare message would not tell it.
+				out.Errno = int32(syscall.EAGAIN)
+			}
 		}
 		return ss.Send(out)
 
