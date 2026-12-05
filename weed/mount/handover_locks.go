@@ -16,6 +16,9 @@ import (
 //	                                 otherwise the application can see errno 512. Export refuses
 //	                                 while one is blocked; the caller resumes serving and retries.
 //	inodeLocks.wakeRefs, dead        empty/rebuilt: a woken waiter still retrying is a waiter.
+//	lockRange.Fh, WFS.flockOpens     empty: which open took a flock. Without it a RELEASE drops its
+//	                                 owner's flocks whatever open took them, as before the record;
+//	                                 only an owner reused across the handover is exposed.
 //	WFS.routedLockWaiters            empty: the same for SETLKW polling a routed (-dlm) lock.
 //	WFS.fhLocks                      crosses: the owners per open fh, which RELEASE drains (the
 //	                                 kernel sends no cleanup for OFD locks).
