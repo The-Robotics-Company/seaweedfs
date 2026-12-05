@@ -242,8 +242,11 @@ func ShouldReassignUpload(err error) bool {
 const maxImmediateReassigns = 3
 
 // assignVolumeTimeout bounds a single AssignVolume RPC so an overwhelmed filer
-// can't block the caller forever. Overridable in tests.
-var assignVolumeTimeout = 30 * time.Second
+// can't block the caller forever. Overridable in tests. It stays under the
+// mount's per-filer call wait (filerRPCTimeout, 20s): the filer answers a
+// little before this deadline (Assign), and a mount that gave up first would
+// see a timeout it retries instead of the full cluster it reports as ENOSPC.
+var assignVolumeTimeout = 15 * time.Second
 
 // HTTPClient interface for testing
 type HTTPClient interface {

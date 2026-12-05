@@ -59,14 +59,27 @@ func Assign(ctx context.Context, masterFn GetMasterFn, grpcDialOption grpc.DialO
 	deadline := time.Now().Add(30 * time.Second)
 	deadlineCtx, deadlineCancel := context.WithDeadline(ctx, deadline)
 	defer deadlineCancel()
+	// Stop retrying a little before the caller's own deadline, so the
+	// master's last answer reaches the caller instead of the caller's
+	// timeout. A filer serving a mount's AssignVolume otherwise spends the
+	// mount's whole deadline retrying "no writable volumes" while every disk
+	// is full: the mount sees a timeout, which it retries, instead of the
+	// answer it turns into ENOSPC, and its writes hang.
+	if d, ok := ctx.Deadline(); ok {
+		if retryEnd := d.Add(-assignReplyHeadroom(time.Until(d))); retryEnd.Before(deadline) {
+			deadline = retryEnd
+		}
+	}
 
 	for i, request := range requests {
 		if request == nil {
 			continue
 		}
 
+		// The first request gets its one attempt even when the caller's
+		// deadline leaves no time to retry it.
 		remaining := time.Until(deadline)
-		if remaining <= 0 {
+		if remaining <= 0 && lastError != nil {
 			break
 		}
 
@@ -155,6 +168,13 @@ func Assign(ctx context.Context, masterFn GetMasterFn, grpcDialOption grpc.DialO
 	}
 
 	return ret, lastError
+}
+
+// assignReplyHeadroom is how long before a caller's deadline Assign stops
+// retrying, so its answer is back in time: a tenth of the time left, at most
+// two seconds.
+func assignReplyHeadroom(left time.Duration) time.Duration {
+	return min(left/10, 2*time.Second)
 }
 
 func LookupJwt(ctx context.Context, master pb.ServerAddress, grpcDialOption grpc.DialOption, fileId string) (token security.EncodedJwt) {
