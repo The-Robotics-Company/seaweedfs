@@ -41,6 +41,8 @@ func (s *posixOwnerFiler) PosixLock(ctx context.Context, req *filer_pb.PosixLock
 		resp.Granted = granted
 	case filer_pb.PosixLockOp_UNLOCK:
 		s.locks.Unlock(req.Key, lk)
+	case filer_pb.PosixLockOp_RELEASE_FLOCK_OWNER:
+		s.locks.ReleaseFlockOwner(req.Key, posixlock.Session{Sid: lk.Sid}, lk.Owner)
 	case filer_pb.PosixLockOp_KEEP_ALIVE:
 		s.mu.Lock()
 		arrived, gate := s.arrived, s.gate

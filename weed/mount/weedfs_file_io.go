@@ -157,7 +157,7 @@ func (wfs *WFS) Release(cancel <-chan struct{}, in *fuse.ReleaseIn) {
 	// not pin a dead holder's lock in the table. The kernel only reports a
 	// lock_owner for flock holders, so OFD and leftover POSIX locks are
 	// drained through the owners recorded for this open's fh value.
-	if in.ReleaseFlags&fuse.FUSE_RELEASE_FLOCK_UNLOCK != 0 {
+	if in.ReleaseFlags&fuse.FUSE_RELEASE_FLOCK_UNLOCK != 0 && wfs.flockOpens.released(in.NodeId, in.LockOwner, in.Fh) {
 		wfs.releaseFlockOwner(in.NodeId, in.LockOwner)
 	}
 	for owner := range wfs.fhLocks.pop(in.Fh) {

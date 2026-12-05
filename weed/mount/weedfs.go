@@ -219,6 +219,7 @@ type WFS struct {
 	// metadata subscription resumes from instead of the start time.
 	handoverMetaTsNs  int64
 	fhLocks           fhLockOwners // non-flock lock owners per open fh, drained at release
+	flockOpens        flockOpens   // the open each flock owner was last granted through
 	peerRegistrar     *PeerRegistrar
 	peerDirectory     *PeerDirectory
 	peerGrpcServer    *PeerGrpcServer
