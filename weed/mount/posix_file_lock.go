@@ -53,6 +53,45 @@ type fhLockOwners struct {
 	m  map[uint64]map[uint64]struct{}
 }
 
+// flockOpens maps each flock owner of an inode to the open (fh value) that
+// was last granted a flock under it. The kernel names a flock owner by its
+// open file description's address, which a later open reuses once the
+// description is freed, and it sends the old description's RELEASE in the
+// background: a new open can lock under the same owner before that RELEASE
+// arrives. Release drops an owner's flocks only when the closing open is the
+// one that took them.
+type flockOpens struct {
+	mu sync.Mutex
+	m  map[flockOwnerKey]uint64
+}
+
+type flockOwnerKey struct{ inode, owner uint64 }
+
+func (f *flockOpens) granted(inode, owner, fh uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.m == nil {
+		f.m = make(map[flockOwnerKey]uint64)
+	}
+	f.m[flockOwnerKey{inode, owner}] = fh
+}
+
+// released reports whether the RELEASE of open fh drops owner's flocks on
+// inode: no other open took a flock under owner since. An owner with no
+// record (taken before a handover) is released as the kernel asks.
+func (f *flockOpens) released(inode, owner, fh uint64) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	k := flockOwnerKey{inode, owner}
+	if last, ok := f.m[k]; ok {
+		if last != fh {
+			return false
+		}
+		delete(f.m, k)
+	}
+	return true
+}
+
 func (l *fhLockOwners) add(fh, owner uint64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()

@@ -71,9 +71,14 @@ func (wfs *WFS) SetLkw(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status {
 
 // noteFhLockOwner remembers a granted non-flock lock owner under the open it
 // was taken on, so Release can drain every lock the file description held —
-// the kernel sends no cleanup notice for OFD locks.
+// the kernel sends no cleanup notice for OFD locks — and a granted flock's
+// open, so a stale RELEASE of its reused owner leaves it alone (flockOpens).
 func (wfs *WFS) noteFhLockOwner(in *fuse.LkIn, status fuse.Status) {
-	if status != fuse.OK || in.Lk.Typ == f_UNLCK || in.LkFlags&fuse.FUSE_LK_FLOCK != 0 {
+	if status != fuse.OK || in.Lk.Typ == f_UNLCK {
+		return
+	}
+	if in.LkFlags&fuse.FUSE_LK_FLOCK != 0 {
+		wfs.flockOpens.granted(in.NodeId, in.Owner, in.Fh)
 		return
 	}
 	wfs.fhLocks.add(in.Fh, in.Owner)
