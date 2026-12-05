@@ -1257,6 +1257,12 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 		return
 	}
 	handled = true
+	// Read before the handle's locks: a filer call must not hold them.
+	fence := fh.entryVersionTsNs.Load()
+	stored, storedVersion, verified, skip := wfs.verifyLateForeignEvent(fh, invalidation, fence)
+	if skip {
+		return
+	}
 	fhActiveLock := wfs.fhLockTable.AcquireLock("invalidateFunc", fh.fh, util.ExclusiveLock)
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 	fh.entryLock.Lock()
@@ -1269,6 +1275,11 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	// handle keeps its writes and its name. Its flush creates the entry only
 	// if the name is free, so a taken name is reported as a conflict there.
 	if fh.unpublishedCreate() {
+		return
+	}
+	// A flush or another event moved the handle on while the filer was asked:
+	// the answer may predate what the handle holds now.
+	if verified && fh.entryVersionTsNs.Load() != fence {
 		return
 	}
 
@@ -1317,8 +1328,10 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	// learn at the path it left: whatever the cache holds there by now is
 	// another file's. The rename's event for the new path brings the entry.
 	var candidate *filer_pb.Entry
-	candidateTsNs := eventTsNs
-	if !moved {
+	candidateTsNs, candidateSignature := eventTsNs, int32(0)
+	if verified && stored != nil {
+		candidate, candidateTsNs, candidateSignature = stored, storedVersion.tsNs, storedVersion.signature
+	} else if !moved && !verified {
 		if storeEntry, storeVersionTsNs, found := wfs.cachedEntrySince(filePath, eventTsNs); found {
 			candidate = storeEntry.ToProtoEntry()
 			candidateTsNs = storeVersionTsNs
@@ -1365,7 +1378,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	// the live entry, and a re-delivered base must not discard them.
 	base := fh.baseEntry.Load()
 	if base != nil && proto.Equal(candidate, base) {
-		fh.advanceEntryVersion(candidateTsNs, 0)
+		fh.advanceEntryVersion(candidateTsNs, candidateSignature)
 		return
 	}
 	// A dirty handle replays its own changes onto the peer's entry, keeping
@@ -1374,7 +1387,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	if fh.dirtyMetadata && base != nil {
 		if sameContentFile(candidate, base) && fh.mergePeerContent(candidate, base) {
 			fh.adoptPeerBase(proto.Clone(candidate).(*filer_pb.Entry))
-			fh.advanceEntryVersion(candidateTsNs, 0)
+			fh.advanceEntryVersion(candidateTsNs, candidateSignature)
 		}
 		return
 	}
@@ -1404,7 +1417,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 		detached = true
 		fh.isDeleted = true
 		fh.deleteEpoch++
-		fh.advanceEntryVersion(candidateTsNs, 0)
+		fh.advanceEntryVersion(candidateTsNs, candidateSignature)
 		return
 	}
 	// Dirty pages overlay content, so only a content change invalidates them:
@@ -1416,8 +1429,44 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	}
 	fh.SetEntry(candidate)
 	fh.baseEntry.Store(proto.Clone(candidate).(*filer_pb.Entry))
-	fh.advanceEntryVersion(candidateTsNs, 0)
+	fh.advanceEntryVersion(candidateTsNs, candidateSignature)
 	return
+}
+
+// verifyLateForeignEvent reads the filer's entry for an event that the
+// handle's fence would skip if one clock had stamped both: logged by another
+// filer at or before the handle's position. Such an event is either a peer's
+// change the two clocks cannot order, or one delivered late, as a filer's log
+// replayed to its peers after it restarts. Applied, a late event rolls the
+// handle back to an old entry, which the next flush is then refused against,
+// or, naming an earlier file at the path, detaches the handle as replaced: its
+// later fsyncs then succeed without publishing anything. What the filer stores
+// now decides instead. verified reports that the filer answered, with stored
+// nil when the path is empty there; skip reports that the event is not to be
+// applied: the filer could not be asked, or it still has the path the event
+// says another file took or vacated without a delete.
+func (wfs *WFS) verifyLateForeignEvent(fh *FileHandle, invalidation meta_cache.EntryInvalidation, fence int64) (stored *filer_pb.Entry, version entryVersion, verified, skip bool) {
+	if invalidation.TsNs == 0 || invalidation.RenamedTo != "" || invalidation.TsNs > fence ||
+		sameClockDomain(fh.entryVersionSignature.Load(), invalidation.Signatures) {
+		return nil, entryVersion{}, false, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), wfs.filerRPCWait())
+	defer cancel()
+	entry, version, err := wfs.lookupEntryOnFiler(ctx, invalidation.Path)
+	switch {
+	case errors.Is(err, filer_pb.ErrNotFound):
+		// Gone on the filer: a delete takes effect, an update or a
+		// replacement there is history.
+		return nil, version, true, !invalidation.Deleted
+	case err != nil:
+		glog.V(0).Infof("event at %d for open %s is older than the handle's position %d from another filer, and the filer cannot be asked for the entry: %v; keeping the handle", invalidation.TsNs, invalidation.Path, fence, err)
+		return nil, version, false, true
+	}
+	if entry.Attributes == nil {
+		entry.Attributes = &filer_pb.FuseAttributes{}
+	}
+	wfs.mapPbIdFromFilerToLocal(entry)
+	return entry, version, true, false
 }
 
 // replacedByAnotherFile reports whether stored is provably not the file base
