@@ -373,16 +373,22 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 		}
 		glog.V(1).Infof("%s.%s masterClient gRPC stream established to %s in %v", mc.FilerGroup, mc.clientType, master, time.Since(connectStartTime))
 
-		// The stream is usable for queries before registration, so callers
-		// blocked in GetMaster (e.g. loading a chunked filer.conf during
-		// startup) proceed while the announce gate still holds.
-		mc.setCurrentMaster(master)
-
+		// While the announce gate holds, queries go to this master before it
+		// has said whether it leads, so callers blocked in GetMaster (e.g.
+		// loading a chunked filer.conf during startup) proceed. Otherwise the
+		// master serves queries only once its first answer shows it leads: a
+		// follower answers some, like ListClusterNodes, from its own empty
+		// state.
 		if mc.announceCh != nil {
 			select {
 			case <-mc.announceCh:
-			case <-ctx.Done():
-				return ctx.Err()
+			default:
+				mc.setCurrentMaster(master)
+				select {
+				case <-mc.announceCh:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
 		}
 
