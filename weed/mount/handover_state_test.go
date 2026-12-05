@@ -794,7 +794,7 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 			"lastListedName": "crosses", "snapshotTsNs": "crosses",
 		},
 		"inodeLocks": {"mu": "rebuilt", "locks": "crosses", "waiters": "empty", "wakeRefs": "empty", "dead": "rebuilt"},
-		"lockRange":  {"Start": "crosses", "End": "crosses", "Typ": "crosses", "Owner": "crosses", "Pid": "crosses", "IsFlock": "crosses"},
+		"lockRange":  {"Start": "crosses", "End": "crosses", "Typ": "crosses", "Owner": "crosses", "Pid": "crosses", "IsFlock": "crosses", "Fh": "empty"},
 	}
 	types := map[string]reflect.Type{
 		"FileHandle": reflect.TypeOf(FileHandle{}), "InodeToPath": reflect.TypeOf(InodeToPath{}),
