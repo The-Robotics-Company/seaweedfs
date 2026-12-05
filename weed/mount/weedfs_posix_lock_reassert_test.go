@@ -23,6 +23,9 @@ type posixOwnerFiler struct {
 	mu      sync.Mutex
 	arrived chan struct{}
 	gate    chan struct{}
+	// releaseArrived and releaseGate hold back a RELEASE_FLOCK_OWNER the same way.
+	releaseArrived chan struct{}
+	releaseGate    chan struct{}
 }
 
 func pbToPosixRange(l *filer_pb.PosixLockRange) posixlock.Range {
@@ -42,6 +45,14 @@ func (s *posixOwnerFiler) PosixLock(ctx context.Context, req *filer_pb.PosixLock
 	case filer_pb.PosixLockOp_UNLOCK:
 		s.locks.Unlock(req.Key, lk)
 	case filer_pb.PosixLockOp_RELEASE_FLOCK_OWNER:
+		s.mu.Lock()
+		arrived, gate := s.releaseArrived, s.releaseGate
+		s.releaseArrived = nil
+		s.mu.Unlock()
+		if arrived != nil {
+			close(arrived)
+			<-gate
+		}
 		s.locks.ReleaseFlockOwner(req.Key, posixlock.Session{Sid: lk.Sid}, lk.Owner)
 	case filer_pb.PosixLockOp_KEEP_ALIVE:
 		s.mu.Lock()

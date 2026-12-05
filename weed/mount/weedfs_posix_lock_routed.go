@@ -247,7 +247,7 @@ func (wfs *WFS) routedSetLk(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status {
 	}
 	ctx, done := posixLockContext(cancel)
 	defer done()
-	granted, err := wfs.tryRoutedLock(ctx, key, in.NodeId, lk)
+	granted, err := wfs.tryRoutedLock(ctx, key, in.NodeId, in.Fh, lk)
 	if err != nil {
 		glog.Warningf("routed SetLk %s: %v", key, err)
 		return fuse.EIO
@@ -260,7 +260,7 @@ func (wfs *WFS) routedSetLk(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status {
 
 // tryRoutedLock asks the key's owner filer for lk once and records a grant,
 // holding the key's stripe so a re-assertion sees the grant or neither.
-func (wfs *WFS) tryRoutedLock(ctx context.Context, key string, inode uint64, lk posixlock.Range) (bool, error) {
+func (wfs *WFS) tryRoutedLock(ctx context.Context, key string, inode, fh uint64, lk posixlock.Range) (bool, error) {
 	mu := wfs.posixKeyMu.forKey(key)
 	mu.RLock()
 	defer mu.RUnlock()
@@ -272,6 +272,9 @@ func (wfs *WFS) tryRoutedLock(ctx context.Context, key string, inode uint64, lk 
 		return false, nil
 	}
 	wfs.recordPosixGrant(key, inode, lk)
+	if lk.IsFlock {
+		wfs.flockOpens.granted(inode, lk.Owner, fh)
+	}
 	return true, nil
 }
 
@@ -292,7 +295,7 @@ func (wfs *WFS) routedSetLkw(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status 
 	wfs.routedLockWaiters.Add(1)
 	defer wfs.routedLockWaiters.Add(-1)
 	return posixPollAcquire(cancel, func() (bool, error) {
-		return wfs.tryRoutedLock(ctx, key, in.NodeId, lk)
+		return wfs.tryRoutedLock(ctx, key, in.NodeId, in.Fh, lk)
 	})
 }
 
@@ -384,14 +387,19 @@ func (wfs *WFS) routedReleasePosixOwner(inode, owner uint64) bool {
 	return true
 }
 
-func (wfs *WFS) routedReleaseFlockOwner(inode, owner uint64) {
+func (wfs *WFS) routedReleaseFlockOwner(inode, owner, fh uint64) {
 	key, ok := wfs.posixLockKeyForInode(inode)
 	if !ok {
 		return
 	}
+	// Exclusive: a flock granted to a later open under the same owner is
+	// recorded either before the check below or after the release is done.
 	mu := wfs.posixKeyMu.forKey(key)
-	mu.RLock()
-	defer mu.RUnlock()
+	mu.Lock()
+	defer mu.Unlock()
+	if !wfs.flockOpens.released(inode, owner, fh) {
+		return
+	}
 	wfs.posixOwn.ReleaseFlockOwner(key, posixlock.Session{Sid: wfs.posixSid}, owner)
 	ctx, cancel := context.WithTimeout(context.Background(), posixLockReleaseTimeout)
 	defer cancel()
@@ -424,12 +432,12 @@ func (wfs *WFS) releasePosixOwner(inode, owner uint64) bool {
 	return true
 }
 
-func (wfs *WFS) releaseFlockOwner(inode, owner uint64) {
+func (wfs *WFS) releaseFlockOwner(inode, owner, fh uint64) {
 	if wfs.crossMountLocks() {
-		wfs.routedReleaseFlockOwner(inode, owner)
+		wfs.routedReleaseFlockOwner(inode, owner, fh)
 		return
 	}
-	wfs.posixLocks.ReleaseFlockOwner(inode, owner)
+	wfs.posixLocks.ReleaseFlockOwner(inode, owner, fh)
 }
 
 func (wfs *WFS) hasPosixOwner(inode, owner uint64) bool {

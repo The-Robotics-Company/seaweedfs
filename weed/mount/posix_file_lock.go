@@ -18,6 +18,10 @@ type lockRange struct {
 	// flock and fcntl locks have different ownership and close semantics.
 	// Keep them in separate namespaces inside the table.
 	IsFlock bool
+	// Fh is the open a flock was granted through, so a RELEASE of an earlier
+	// open under the same, reused owner leaves it alone (see flockOpens); 0
+	// when unknown (a POSIX lock, or one taken before a handover).
+	Fh uint64
 }
 
 // inodeLocks holds all locks for one inode plus a waiter queue for SetLkw.
@@ -59,7 +63,11 @@ type fhLockOwners struct {
 // description is freed, and it sends the old description's RELEASE in the
 // background: a new open can lock under the same owner before that RELEASE
 // arrives. Release drops an owner's flocks only when the closing open is the
-// one that took them.
+// one that took them. The local lock table keeps the open in each lock
+// (lockRange.Fh); with routed locks the mount records it here, under the key's
+// stripe with the grant, and Release checks it under the stripe held
+// exclusively, so a grant is recorded either before the check or after the
+// release reached the owner filer.
 type flockOpens struct {
 	mu sync.Mutex
 	m  map[flockOwnerKey]uint64
@@ -514,11 +522,13 @@ func (plt *PosixLockTable) ReleaseOwner(inode uint64, owner uint64) {
 	})
 }
 
-// ReleaseFlockOwner removes flock locks for a released file description.
-// FUSE only provides LockOwner on RELEASE when FUSE_RELEASE_FLOCK_UNLOCK is set.
-func (plt *PosixLockTable) ReleaseFlockOwner(inode uint64, owner uint64) {
+// ReleaseFlockOwner removes flock locks for a released file description, the
+// open fh. FUSE only provides LockOwner on RELEASE when
+// FUSE_RELEASE_FLOCK_UNLOCK is set. A flock a later open took under the same
+// owner stays (see flockOpens).
+func (plt *PosixLockTable) ReleaseFlockOwner(inode uint64, owner, fh uint64) {
 	plt.releaseMatching(inode, func(lk lockRange) bool {
-		return lk.IsFlock && lk.Owner == owner
+		return lk.IsFlock && lk.Owner == owner && (lk.Fh == 0 || fh == 0 || lk.Fh == fh)
 	})
 }
 
