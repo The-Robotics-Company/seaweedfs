@@ -351,7 +351,7 @@ func TestReleaseFlockOwnerDoesNotReleasePosixLocks(t *testing.T) {
 	plt.SetLk(inode, lockRange{Start: 0, End: 99, Typ: syscall.F_WRLCK, Owner: 1, Pid: 10})
 	plt.SetLk(inode, lockRange{Start: 0, End: math.MaxUint64, Typ: syscall.F_WRLCK, Owner: 2, Pid: 10, IsFlock: true})
 
-	plt.ReleaseFlockOwner(inode, 2)
+	plt.ReleaseFlockOwner(inode, 2, 0)
 
 	var out fuse.LkOut
 	plt.GetLk(inode, lockRange{Start: 0, End: 99, Typ: syscall.F_WRLCK, Owner: 3, Pid: 30}, &out)
