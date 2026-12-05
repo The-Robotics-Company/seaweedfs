@@ -143,6 +143,10 @@ func createEntryFromResponse(resp *filer_pb.StreamMutateEntryResponse, req *file
 		if readOnly := filer_pb.LegacyReadOnlyError(cr.Error); readOnly != nil {
 			return nil, fmt.Errorf("CreateEntry %s/%s: %w", req.Directory, req.Entry.Name, readOnly)
 		}
+		if syscall.Errno(resp.Errno) == syscall.EAGAIN {
+			// A filer the create needed was unreachable (writeOwnerUnreachable).
+			return nil, &streamMutateError{msg: cr.Error, errno: syscall.EAGAIN}
+		}
 		return nil, &streamMutateError{msg: cr.Error, errno: syscall.EIO}
 	}
 	if resp.Error != "" {

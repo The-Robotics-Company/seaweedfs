@@ -33,7 +33,8 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 		return s
 	}
 
-	now := time.Now().Unix()
+	created := time.Now()
+	now := created.Unix()
 
 	dirFullPath, code := wfs.inodeToPath.GetPath(in.NodeId)
 	if code != fuse.OK {
@@ -52,9 +53,13 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 		Name:        name,
 		IsDirectory: true,
 		Attributes: &filer_pb.FuseAttributes{
+			// The nanoseconds tell this mkdir from another mount's of the
+			// same name in the same second (createExclusiveEntry).
 			Mtime:    now,
+			MtimeNs:  int32(created.Nanosecond()),
 			Crtime:   now,
 			Ctime:    now,
+			CtimeNs:  int32(created.Nanosecond()),
 			FileMode: uint32(os.ModeDir) | in.Mode,
 			Uid:      in.Uid,
 			Gid:      in.Gid,
@@ -88,7 +93,7 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 	}
 
 	glog.V(1).Infof("mkdir: %v", request)
-	resp, err := wfs.streamCreateEntry(context.Background(), request)
+	resp, err := wfs.createExclusiveEntry(context.Background(), request)
 	if err != nil {
 		glog.V(0).Infof("mkdir %s: %v", entryFullPath, err)
 	} else {

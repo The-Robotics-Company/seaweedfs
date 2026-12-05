@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"syscall"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -18,11 +19,26 @@ func (wfs *WFS) streamCreateEntry(ctx context.Context, req *filer_pb.CreateEntry
 
 // streamCreateEntryTracked is streamCreateEntry that also reports whether an
 // attempt failed without the filer's verdict: that attempt may have stored the
-// entry, which a later attempt then finds.
+// entry, which a later attempt then finds. A create the filer routes to the
+// path's write owner keeps retrying an unreachable filer for routedCreateWait.
 func (wfs *WFS) streamCreateEntryTracked(ctx context.Context, req *filer_pb.CreateEntryRequest) (resp *filer_pb.CreateEntryResponse, unanswered bool, err error) {
+	send := func() error {
+		var lost bool
+		resp, lost, err = wfs.streamCreateEntryOnce(ctx, req)
+		unanswered = unanswered || lost
+		return err
+	}
+	if !isRoutedCreate(req) {
+		return resp, unanswered, send()
+	}
+	return resp, unanswered, retryRoutedCreate(ctx, send)
+}
+
+// streamCreateEntryOnce is one try over the stream, then over unary calls.
+func (wfs *WFS) streamCreateEntryOnce(ctx context.Context, req *filer_pb.CreateEntryRequest) (resp *filer_pb.CreateEntryResponse, unanswered bool, err error) {
 	if wfs.streamMutate != nil && wfs.streamMutate.IsAvailable() {
 		resp, err := wfs.streamMutate.CreateEntry(ctx, req)
-		if err == nil || !errors.Is(err, ErrStreamTransport) {
+		if err == nil || !errors.Is(err, ErrStreamTransport) && !writeOwnerUnreachable(err) {
 			return resp, false, err // success or application error — don't retry
 		}
 		glog.V(1).Infof("streamCreateEntry %s/%s: stream failed, falling back to unary: %v", req.Directory, req.Entry.Name, err)
@@ -35,6 +51,58 @@ func (wfs *WFS) streamCreateEntryTracked(ctx context.Context, req *filer_pb.Crea
 		return callErr
 	})
 	return resp, unanswered, err
+}
+
+// writeOwnerUnreachable reports a stream create the filer failed because the
+// path's write owner did not answer: the unary fallback retries it. The request
+// may have reached the owner.
+func writeOwnerUnreachable(err error) bool {
+	var streamErr *streamMutateError
+	return errors.As(err, &streamErr) && streamErr.errno == syscall.EAGAIN
+}
+
+// isRoutedCreate reports a create the filer forwards to the path's write owner,
+// whose per-path lock arbitrates it cluster-wide.
+func isRoutedCreate(req *filer_pb.CreateEntryRequest) bool {
+	return req.OExcl || len(req.GetCondition().GetClauses()) > 0
+}
+
+// routedCreateWait bounds how long a routed create retries an unreachable
+// filer. Every filer forwards it to the path's write owner, so while that owner
+// is down no filer can serve it, and the filer-wide retry gives up within
+// seconds. A killed owner is restarted by systemd, or leaves the ring once the
+// master sees it gone, well within this.
+var (
+	routedCreateWait       = 45 * time.Second
+	routedCreateRetryPause = time.Second
+)
+
+// retryRoutedCreate runs send until it ends in other than a transient filer
+// failure, or routedCreateWait has passed.
+func retryRoutedCreate(ctx context.Context, send func() error) error {
+	deadline := time.Now().Add(routedCreateWait)
+	for {
+		err := send()
+		if err == nil || !isRetryableFilerCall(err) || ctx.Err() != nil {
+			return err
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return err
+		}
+		glog.V(1).Infof("routed create: retrying for %v: %v", remaining.Round(time.Second), err)
+		pause := routedCreateRetryPause
+		if pause > remaining {
+			pause = remaining
+		}
+		timer := time.NewTimer(pause)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return err
+		case <-timer.C:
+		}
+	}
 }
 
 // streamUpdateEntry routes an UpdateEntryRequest through the streaming mux
