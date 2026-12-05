@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -79,33 +80,79 @@ func TestAssignRetriesOnUnavailable(t *testing.T) {
 	}
 }
 
-func TestAssignStopsOnContextCancel(t *testing.T) {
+func TestAssignAnswersBeforeContextDeadline(t *testing.T) {
 	srv := &fakeAssignServer{unavailableCount: 1000} // never succeeds
 	addr := startFakeServer(t, srv)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	start := time.Now()
 	_, err := Assign(ctx, func(_ context.Context) pb.ServerAddress {
 		return addr
 	}, grpc.WithTransportCredentials(insecure.NewCredentials()), &VolumeAssignRequest{Count: 1})
 
-	elapsed := time.Since(start)
-	if err == nil {
-		t.Fatal("expected error from context cancellation")
+	// The master's last answer, before the deadline, not the deadline itself:
+	// a caller across the network must get the answer in time.
+	if ctx.Err() != nil {
+		t.Fatalf("Assign returned after the caller's deadline: %v", err)
 	}
-	// Should stop within a reasonable time after context deadline
-	if elapsed > 5*time.Second {
-		t.Errorf("took %v, expected to stop near context deadline of 2s", elapsed)
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("got %v, want the master's Unavailable", err)
 	}
 	// Verify the loop actually retried (not just an immediate failure)
 	if calls := srv.callCount.Load(); calls <= 1 {
 		t.Errorf("expected multiple retry attempts, got %d calls", calls)
 	}
-	// Verify the error is from context deadline
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("expected context.DeadlineExceeded, got: %v", err)
+}
+
+func TestAssignStopsOnContextCancel(t *testing.T) {
+	srv := &fakeAssignServer{unavailableCount: 1000} // never succeeds
+	addr := startFakeServer(t, srv)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(1500*time.Millisecond, cancel)
+
+	_, err := Assign(ctx, func(_ context.Context) pb.ServerAddress {
+		return addr
+	}, grpc.WithTransportCredentials(insecure.NewCredentials()), &VolumeAssignRequest{Count: 1})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("expected context.Canceled, got: %v", err)
+	}
+}
+
+// fullAssignServer answers like a master whose disks are all full while it
+// keeps trying to grow volumes.
+type fullAssignServer struct {
+	master_pb.UnimplementedSeaweedServer
+}
+
+func (fullAssignServer) Assign(context.Context, *master_pb.AssignRequest) (*master_pb.AssignResponse, error) {
+	return nil, status.Error(codes.ResourceExhausted, "no writable volumes for collection:, volume growth in progress")
+}
+
+// A filer's AssignVolume runs under its caller's deadline. Its answer must
+// reach the caller before that deadline, or the mount sees a timeout it
+// retries instead of the full cluster it reports as ENOSPC.
+func TestAssignAnswersNoWritableVolumesBeforeCallerDeadline(t *testing.T) {
+	addr := startFakeServer(t, fullAssignServer{})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_, err := Assign(ctx, func(context.Context) pb.ServerAddress { return addr },
+		grpc.WithTransportCredentials(insecure.NewCredentials()), &VolumeAssignRequest{Count: 1})
+	if ctx.Err() != nil {
+		t.Fatalf("Assign returned after the caller's deadline: %v", err)
+	}
+	if err == nil || !strings.Contains(err.Error(), "no writable volumes") {
+		t.Fatalf("got %v, want the master's no writable volumes", err)
+	}
+}
+
+func TestAssignReplyHeadroom(t *testing.T) {
+	for left, want := range map[time.Duration]time.Duration{20 * time.Second: 2 * time.Second, 5 * time.Second: 500 * time.Millisecond, 0: 0} {
+		if got := assignReplyHeadroom(left); got != want {
+			t.Errorf("assignReplyHeadroom(%v) = %v, want %v", left, got, want)
+		}
 	}
 }
 

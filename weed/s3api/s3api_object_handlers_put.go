@@ -1992,8 +1992,7 @@ func filerErrorToS3Error(err error) s3err.ErrorCode {
 	}
 }
 
-// s3AssignVolumeTimeout bounds one AssignVolume RPC; it mirrors operation's
-// unexported assignVolumeTimeout.
+// s3AssignVolumeTimeout bounds one AssignVolume RPC.
 const s3AssignVolumeTimeout = 30 * time.Second
 
 // assignUploadVolume asks a filer for a volume for one upload chunk. ctx follows
