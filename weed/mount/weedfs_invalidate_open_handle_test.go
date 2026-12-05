@@ -1825,8 +1825,10 @@ func TestUnversionedRemoteDownloadDoesNotOverwriteVersioned(t *testing.T) {
 // re-apply the base check absorbs when it turns out to be redundant.
 func TestEventFromAnotherFilerIsNotFencedByForeignClock(t *testing.T) {
 	wfs := newInvalidateTestWFS(t)
-	// Filer A answers the open-time lookup and stamps its fence at 5000.
-	startFakeFiler(t, wfs, &fakeFilerServer{lookupSize: 200, lookupLogTsNs: 5000, lookupSignature: 11})
+	// Filer A answers the open-time lookup and stamps its fence at 5000. Asked
+	// again, as for an event below that fence from another clock, it holds
+	// the peer's change.
+	startFakeFiler(t, wfs, &fakeFilerServer{lookupSize: 200, lookupLogTsNs: 5000, lookupSignature: 11, lookupSize2: 900, lookupLogTsNs2: 6000})
 
 	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/file"), time.Now().Unix(), false, false, 0, false)
 	fh, _, status := wfs.AcquireHandle(context.Background(), inode, 0, 0, 0)
