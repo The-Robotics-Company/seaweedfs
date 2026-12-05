@@ -247,35 +247,80 @@ func (wfs *WFS) routedSetLk(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status {
 	}
 	ctx, done := posixLockContext(cancel)
 	defer done()
-	granted, err := wfs.tryRoutedLock(ctx, key, in.NodeId, in.Fh, lk)
-	if err != nil {
-		glog.Warningf("routed SetLk %s: %v", key, err)
-		return fuse.EIO
+	return posixAwaitVerdict(cancel, func() (bool, bool, error) {
+		granted, conflict, err := wfs.tryRoutedLockVerdict(ctx, key, in.NodeId, in.Fh, lk)
+		if err != nil {
+			glog.Warningf("routed SetLk %s: %v", key, err)
+		}
+		return granted, conflict, err
+	})
+}
+
+// posixDeferralWait bounds how long a non-blocking lock waits for an owner
+// filer that defers its verdict: one that just restarted (posixLockWarmup, 10s)
+// or just took the key over from a filer it cannot reach (the ring's cooling
+// window, 5s). A variable so tests can shorten it.
+var posixDeferralWait = 15 * time.Second
+
+// posixAwaitVerdict runs a non-blocking lock attempt until the owner filer
+// decides it. A deferral (neither granted nor a conflict) means the owner
+// cannot yet tell whether the range is free, not that it is held: answering
+// EAGAIN would report a conflict that may not exist, and an application
+// without a busy handler (SQLite before its busy_timeout is set) fails on it.
+// So it retries with backoff until the owner grants (OK) or names a conflict
+// (EAGAIN), the attempt errors (EIO), cancel fires (EINTR), or
+// posixDeferralWait passes (EAGAIN).
+func posixAwaitVerdict(cancel <-chan struct{}, try func() (granted, conflict bool, err error)) fuse.Status {
+	deadline := time.Now().Add(posixDeferralWait)
+	backoff := posixLockMinBackoff
+	for {
+		granted, conflict, err := try()
+		switch {
+		case err != nil:
+			return fuse.EIO
+		case granted:
+			return fuse.OK
+		case conflict || !time.Now().Before(deadline):
+			return fuse.EAGAIN
+		}
+		timer := time.NewTimer(backoff + time.Duration(rand.Int64N(int64(backoff))))
+		select {
+		case <-cancel:
+			timer.Stop()
+			return fuse.EINTR
+		case <-timer.C:
+		}
+		if backoff *= 2; backoff > posixLockMaxBackoff {
+			backoff = posixLockMaxBackoff
+		}
 	}
-	if !granted {
-		return fuse.EAGAIN
-	}
-	return fuse.OK
 }
 
 // tryRoutedLock asks the key's owner filer for lk once and records a grant,
 // holding the key's stripe so a re-assertion sees the grant or neither.
 func (wfs *WFS) tryRoutedLock(ctx context.Context, key string, inode, fh uint64, lk posixlock.Range) (bool, error) {
+	granted, _, err := wfs.tryRoutedLockVerdict(ctx, key, inode, fh, lk)
+	return granted, err
+}
+
+// tryRoutedLockVerdict is tryRoutedLock that also tells a refusal naming a
+// conflict from a deferred verdict (neither granted nor a conflict).
+func (wfs *WFS) tryRoutedLockVerdict(ctx context.Context, key string, inode, fh uint64, lk posixlock.Range) (granted, conflict bool, err error) {
 	mu := wfs.posixKeyMu.forKey(key)
 	mu.RLock()
 	defer mu.RUnlock()
 	resp, err := wfs.tryPosixLock(ctx, key, lk)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if !resp.GetGranted() {
-		return false, nil
+		return false, resp.GetHasConflict(), nil
 	}
 	wfs.recordPosixGrant(key, inode, lk)
 	if lk.IsFlock {
 		wfs.flockOpens.granted(inode, lk.Owner, fh)
 	}
-	return true, nil
+	return true, false, nil
 }
 
 func (wfs *WFS) routedSetLkw(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status {
