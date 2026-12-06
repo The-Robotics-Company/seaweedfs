@@ -1038,16 +1038,24 @@ func (s *Store) WriteVolumeNeedle(i needle.VolumeId, n *needle.Needle, checkCook
 }
 
 func (s *Store) DeleteVolumeNeedle(i needle.VolumeId, n *needle.Needle, fsync bool) (Size, error) {
+	return s.QueueDeleteVolumeNeedle(i, n, fsync)()
+}
+
+// QueueDeleteVolumeNeedle starts a delete and returns the wait for its
+// outcome. Durable deletes queued back to back share the volume's syncs, so a
+// batch of them costs a few syncs rather than one each.
+func (s *Store) QueueDeleteVolumeNeedle(i needle.VolumeId, n *needle.Needle, fsync bool) func() (Size, error) {
 	if v := s.findVolume(i); v != nil {
 		v.noWriteLock.RLock()
 		noWriteOrDelete := v.noWriteOrDelete
 		v.noWriteLock.RUnlock()
 		if noWriteOrDelete {
-			return 0, fmt.Errorf("volume %d is read only", i)
+			return func() (Size, error) { return 0, fmt.Errorf("volume %d is read only", i) }
 		}
-		return v.deleteNeedle2(n, fsync)
+		return v.queueDeleteNeedle(n, fsync)
 	}
-	return 0, fmt.Errorf("volume %d not found on %s:%d", i, s.Ip, s.Port)
+	err := fmt.Errorf("volume %d not found on %s:%d", i, s.Ip, s.Port)
+	return func() (Size, error) { return 0, err }
 }
 
 func (s *Store) ReadVolumeNeedle(i needle.VolumeId, n *needle.Needle, readOption *ReadOption, onReadSizeFn func(size Size)) (int, error) {

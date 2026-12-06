@@ -520,20 +520,28 @@ func (v *Volume) syncDelete(n *needle.Needle, fsync bool) (Size, error) {
 // deleteNeedle2 acknowledges a durable delete only once its tombstone and .idx
 // row are on disk, through the batch worker like a durable write.
 func (v *Volume) deleteNeedle2(n *needle.Needle, fsync bool) (Size, error) {
+	return v.queueDeleteNeedle(n, fsync)()
+}
+
+// queueDeleteNeedle starts a delete and returns the wait for its outcome. A
+// durable delete is only queued on the batch worker, so a caller with many
+// deletes queues them all before waiting and the worker syncs them together
+// instead of paying one sync for each. Other deletes finish before it returns.
+func (v *Volume) queueDeleteNeedle(n *needle.Needle, fsync bool) func() (Size, error) {
 	v.CancelPendingWrites(n.Id, n.Cookie)
 
-	if !fsync {
-		return v.syncDelete(n, false)
+	if fsync {
+		asyncRequest := needle.NewAsyncRequest(n, false)
+		asyncRequest.ActualSize = needle.GetActualSize(0, v.Version())
+		if v.asyncRequestAppend(asyncRequest) {
+			return func() (Size, error) {
+				_, size, _, err := asyncRequest.WaitComplete()
+				return Size(size), err
+			}
+		}
 	}
-	asyncRequest := needle.NewAsyncRequest(n, false)
-	asyncRequest.ActualSize = needle.GetActualSize(0, v.Version())
-
-	if !v.asyncRequestAppend(asyncRequest) {
-		return v.syncDelete(n, true)
-	}
-	_, size, _, err := asyncRequest.WaitComplete()
-
-	return Size(size), err
+	size, err := v.syncDelete(n, fsync)
+	return func() (Size, error) { return size, err }
 }
 
 func (v *Volume) doDeleteRequest(n *needle.Needle) (Size, error) {

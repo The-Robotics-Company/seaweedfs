@@ -27,6 +27,7 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 
 	now := uint64(time.Now().Unix())
 	replicaErrs := make(map[needle.VolumeId]error)
+	var pending []pendingDelete
 
 	for _, fid := range req.FileIds {
 		vid, id_cookie, err := operation.ParseFileId(fid)
@@ -117,24 +118,12 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 				// the delete cancels in-flight writes carrying this cookie
 				n.Cookie = fidCookie
 			}
-			if size, err := vs.store.DeleteVolumeNeedle(volumeId, n, req.Fsync); err != nil {
-				resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
-					FileId: fid,
-					Status: http.StatusInternalServerError,
-					Error:  err.Error()},
-				)
-			} else if size == 0 {
-				resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
-					FileId: fid,
-					Status: http.StatusNotModified},
-				)
-			} else {
-				resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
-					FileId: fid,
-					Status: http.StatusAccepted,
-					Size:   uint32(size)},
-				)
-			}
+			// Queue every delete before waiting on any: a durable delete
+			// waited on one at a time takes a sync of its own, which held
+			// a busy server to a few hundred deletes a second.
+			result := &volume_server_pb.DeleteResult{FileId: fid}
+			resp.Results = append(resp.Results, result)
+			pending = append(pending, pendingDelete{result, vs.store.QueueDeleteVolumeNeedle(volumeId, n, req.Fsync)})
 		} else {
 			size, err := vs.store.DeleteEcShardNeedle(ecVolume, n, n.Cookie)
 			if errors.Is(err, storage.ErrorDeleted) {
@@ -160,8 +149,26 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 		}
 	}
 
+	for _, p := range pending {
+		if size, err := p.wait(); err != nil {
+			p.result.Status = http.StatusInternalServerError
+			p.result.Error = err.Error()
+		} else if size == 0 {
+			p.result.Status = http.StatusNotModified
+		} else {
+			p.result.Status = http.StatusAccepted
+			p.result.Size = uint32(size)
+		}
+	}
+
 	return resp, nil
 
+}
+
+// pendingDelete is a queued delete and the result it fills once it is done.
+type pendingDelete struct {
+	result *volume_server_pb.DeleteResult
+	wait   func() (types.Size, error)
 }
 
 // checkDeleteReplicas refuses a delete the master cannot route to every
