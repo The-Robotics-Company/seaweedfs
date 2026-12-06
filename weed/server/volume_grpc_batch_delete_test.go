@@ -105,3 +105,50 @@ func TestBatchDeleteFsyncsOnlyWhenAsked(t *testing.T) {
 		})
 	}
 }
+
+// A durable batch used to wait on each delete before queueing the next, so
+// every tombstone took a sync of its own and a filer's deletes drained at the
+// disk's sync rate, far behind the writes they were freeing.
+func TestBatchDeleteDurableDeletesShareSyncs(t *testing.T) {
+	store := storage.NewStore(nil, "localhost", 8080, 18080, "http://localhost:8080", "store-id",
+		[]string{t.TempDir()}, []int32{10}, []util.MinFreeSpace{{}}, "", storage.NeedleMapInMemory,
+		[]types.DiskType{types.HardDriveType}, nil, 0, stats.DefaultDiskIOProbeConfig())
+	t.Cleanup(store.Close)
+	require.NoError(t, store.AddVolume(1, "", storage.NeedleMapInMemory, "000", "", 0, needle.Version3, 0, types.HardDriveType, 0))
+
+	const count = 64
+	fileIds := make([]string, 0, count)
+	for i := 1; i <= count; i++ {
+		n := &needle.Needle{Id: types.NeedleId(i), Cookie: 0x1234, Data: []byte("chunk")}
+		n.Checksum = needle.NewCRC(n.Data)
+		_, err := store.WriteVolumeNeedle(1, n, true, false)
+		require.NoError(t, err)
+		fileIds = append(fileIds, needle.NewFileIdFromNeedle(1, n).String())
+	}
+	fileIds = append(fileIds, needle.NewFileIdFromNeedle(1, &needle.Needle{Id: count + 1, Cookie: 0x1234}).String())
+
+	v := store.GetVolume(1)
+	counting := &syncCountingBackend{BackendStorageFile: v.DataBackend}
+	v.DataBackend = counting
+
+	resp, err := (&VolumeServer{store: store}).BatchDelete(context.Background(), &volume_server_pb.BatchDeleteRequest{
+		FileIds:         fileIds,
+		SkipCookieCheck: true,
+		Fsync:           true,
+	})
+	require.NoError(t, err)
+	require.Len(t, resp.Results, count+1)
+	for i, result := range resp.Results[:count] {
+		require.Equal(t, fileIds[i], result.FileId)
+		require.Equal(t, int32(http.StatusAccepted), result.Status, result.Error)
+		require.Positive(t, result.Size)
+	}
+	require.Equal(t, fileIds[count], resp.Results[count].FileId)
+	require.Equal(t, int32(http.StatusNotModified), resp.Results[count].Status, "a needle the volume never held is already gone")
+	for i := 1; i <= count; i++ {
+		_, err := store.ReadVolumeNeedle(1, &needle.Needle{Id: types.NeedleId(i)}, nil, nil)
+		require.Error(t, err, "needle %d still readable after its delete was acknowledged", i)
+	}
+	require.Positive(t, counting.syncs.Load(), "the tombstones were not synced")
+	require.Less(t, counting.syncs.Load(), int32(count/4), "durable deletes of one batch did not share syncs")
+}
