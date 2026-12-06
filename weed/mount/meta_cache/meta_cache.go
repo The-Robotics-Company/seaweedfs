@@ -96,11 +96,18 @@ var ErrClosed = errors.New("metadata cache is shut down")
 type MetadataResponseApplyOptions struct {
 	NotifyDirectories bool
 	InvalidateEntries bool
+	// Acknowledged marks this mount's own writes as the filer acknowledged
+	// them. Only the paths' own version records fence them, not a listing's
+	// floor: the floor is stamped by the clock of the filer that listed, the
+	// event by that of the filer owning the path, and a write acknowledged
+	// after the listing is not covered by it, whatever the two clocks say.
+	Acknowledged bool
 }
 
 var (
 	LocalMetadataResponseApplyOptions = MetadataResponseApplyOptions{
 		NotifyDirectories: true,
+		Acknowledged:      true,
 	}
 	SubscriberMetadataResponseApplyOptions = MetadataResponseApplyOptions{
 		NotifyDirectories: true,
@@ -679,6 +686,12 @@ func (mc *MetaCache) entryVersionRecordLocked(ctx context.Context, fp util.FullP
 // so only a strictly newer record fences one out. A tombstone is the removal
 // already reflected, and fences at tsNs like any other write.
 func (mc *MetaCache) entryVersionBlocksLocked(ctx context.Context, fp util.FullPath, tsNs int64, removal bool) bool {
+	return mc.versionBlocksLocked(ctx, fp, tsNs, removal, true)
+}
+
+// versionBlocksLocked is entryVersionBlocksLocked, with the listing floors
+// left out unless floors is set.
+func (mc *MetaCache) versionBlocksLocked(ctx context.Context, fp util.FullPath, tsNs int64, removal, floors bool) bool {
 	recordTsNs, tombstone, unversioned := mc.entryVersionRecordLocked(ctx, fp)
 	if unversioned {
 		// Local content no log position describes: fence nothing, so any
@@ -694,7 +707,10 @@ func (mc *MetaCache) entryVersionBlocksLocked(ctx context.Context, fp util.FullP
 	if live && entry.CommitTsNs > recordTsNs {
 		recordTsNs = entry.CommitTsNs
 	}
-	floorTsNs := mc.entryVersionFloorLocked(fp, recordTsNs)
+	floorTsNs := recordTsNs
+	if floors {
+		floorTsNs = mc.entryVersionFloorLocked(fp, recordTsNs)
+	}
 	if removal && !tombstone {
 		return floorTsNs > tsNs
 	}
@@ -1398,11 +1414,11 @@ func (mc *MetaCache) applyMetadataResponseLocked(ctx context.Context, resp *file
 	// the version keeps the newer claim. Each half is gated independently,
 	// except an in-place update: a reflected one must not remove its entry.
 	if resp.TsNs != 0 {
-		if oldPath != "" && mc.entryVersionBlocksLocked(ctx, oldPath, resp.TsNs, true) {
+		if oldPath != "" && mc.versionBlocksLocked(ctx, oldPath, resp.TsNs, true, !options.Acknowledged) {
 			oldPath = ""
 		}
 		if newEntry != nil {
-			if mc.entryVersionBlocksLocked(ctx, newEntry.FullPath, resp.TsNs, false) {
+			if mc.versionBlocksLocked(ctx, newEntry.FullPath, resp.TsNs, false, !options.Acknowledged) {
 				if oldPath == newEntry.FullPath {
 					oldPath = ""
 				}

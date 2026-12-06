@@ -1024,3 +1024,62 @@ func TestBuildKeepsListedEntryNewerThanSnapshot(t *testing.T) {
 	wantSize(500, "a change past the listed commit applies")
 	mc.WaitForEntryInvalidations()
 }
+
+// The mount's own acknowledged writes reach the cache as local events stamped
+// by the filer that owns the path, while a listing floor is stamped by the
+// filer that listed: with a clock behind, the owner stamps the commits of a
+// file created after the listing below its floor. The first publication lands
+// on the unversioned create; the floor must not then fence the next one, or
+// the cache keeps the earlier chunk list: a periodic flush in the middle of an
+// fsync leaves the bytes still uploading as holes, read back as zeros.
+func TestOwnAckIsNotFencedByListingFloor(t *testing.T) {
+	mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{
+		"/":    true,
+		"/dir": true,
+	})
+	defer mc.Shutdown()
+
+	if err := mc.BeginDirectoryBuild(context.Background(), util.FullPath("/dir")); err != nil {
+		t.Fatalf("begin build: %v", err)
+	}
+	if err := mc.CompleteDirectoryBuild(context.Background(), util.FullPath("/dir"), 2000, nil); err != nil {
+		t.Fatalf("complete build: %v", err)
+	}
+	if err := mc.InsertEntry(context.Background(), &filer.Entry{
+		FullPath: "/dir/file",
+		Attr:     filer.Attr{Crtime: time.Unix(1, 0), Mtime: time.Unix(1, 0), Mode: 0100644},
+	}, 0); err != nil {
+		t.Fatalf("local create: %v", err)
+	}
+
+	ack := func(tsNs int64, size uint64) *filer_pb.SubscribeMetadataResponse {
+		return &filer_pb.SubscribeMetadataResponse{
+			Directory: "/dir",
+			TsNs:      tsNs,
+			EventNotification: &filer_pb.EventNotification{
+				OldEntry:      &filer_pb.Entry{Name: "file"},
+				NewEntry:      &filer_pb.Entry{Name: "file", Attributes: &filer_pb.FuseAttributes{FileSize: size, FileMode: 0100644}},
+				NewParentPath: "/dir",
+			},
+		}
+	}
+	for _, event := range []*filer_pb.SubscribeMetadataResponse{ack(1500, 1), ack(1600, 2)} {
+		if err := mc.ApplyMetadataResponse(context.Background(), event, LocalMetadataResponseApplyOptions); err != nil {
+			t.Fatalf("apply acknowledged event at %d: %v", event.TsNs, err)
+		}
+	}
+	entry, _, err := mc.FindEntry(context.Background(), util.FullPath("/dir/file"))
+	if err != nil || entry.FileSize != 2 {
+		t.Fatalf("entry = %+v, %v; want size 2 from the last acknowledged write", entry, err)
+	}
+
+	// The first write's event, delivered late, is still fenced by the path's own record.
+	if err := mc.ApplyMetadataResponse(context.Background(), ack(1500, 1), SubscriberMetadataResponseApplyOptions); err != nil {
+		t.Fatalf("apply late event: %v", err)
+	}
+	entry, _, err = mc.FindEntry(context.Background(), util.FullPath("/dir/file"))
+	if err != nil || entry.FileSize != 2 {
+		t.Fatalf("entry = %+v, %v; want size 2 (a late event must not roll it back)", entry, err)
+	}
+	mc.WaitForEntryInvalidations()
+}
