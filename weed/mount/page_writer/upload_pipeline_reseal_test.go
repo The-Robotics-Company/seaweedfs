@@ -67,7 +67,7 @@ func TestMoveToSealed_ReplaceKeepsUploadReference(t *testing.T) {
 	up.chunksLock.Lock()
 	indexed := up.sealedChunks[0]
 	up.chunksLock.Unlock()
-	if indexed == nil || indexed.chunk != second {
+	if len(indexed) != 1 || indexed[0].chunk != second {
 		t.Errorf("index 0 should still hold the second chunk, got %v", indexed)
 	}
 

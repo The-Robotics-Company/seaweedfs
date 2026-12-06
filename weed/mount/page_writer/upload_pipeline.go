@@ -26,7 +26,7 @@ type UploadPipeline struct {
 	swapFile            *SwapFile
 	chunksLock          sync.Mutex
 	writableChunks      map[LogicChunkIndex]PageChunk
-	sealedChunks        map[LogicChunkIndex]*SealedChunk
+	sealedChunks        map[LogicChunkIndex][]*SealedChunk // per index, oldest seal first
 	activeReadChunks    map[LogicChunkIndex]int
 	readerCountCond     *sync.Cond
 	accountant          *WriteBufferAccountant
@@ -36,7 +36,8 @@ type UploadPipeline struct {
 
 type SealedChunk struct {
 	chunk            PageChunk
-	referenceCounter int // track uploading or reading processes
+	referenceCounter int  // track uploading or reading processes
+	uploaded         bool // its upload finished and attached its chunk
 	// accountant and chunkSize are captured when the chunk is sealed so
 	// FreeReference can release the global write-budget slot exactly once
 	// regardless of which code path triggers the final deref (normal
@@ -71,7 +72,7 @@ func NewUploadPipeline(writers *util.LimitedConcurrentExecutor, chunkSize int64,
 	t := &UploadPipeline{
 		ChunkSize:           chunkSize,
 		writableChunks:      make(map[LogicChunkIndex]PageChunk),
-		sealedChunks:        make(map[LogicChunkIndex]*SealedChunk),
+		sealedChunks:        make(map[LogicChunkIndex][]*SealedChunk),
 		uploaders:           writers,
 		uploaderCountCond:   sync.NewCond(&sync.Mutex{}),
 		saveToStorageFn:     saveToStorageFn,
@@ -356,14 +357,14 @@ func (up *UploadPipeline) MaybeReadDataAt(p []byte, off int64, tsNs int64) (maxS
 	up.chunksLock.Lock()
 	defer up.chunksLock.Unlock()
 
-	// read from sealed chunks first
-	sealedChunk, found := up.sealedChunks[logicChunkIndex]
-	if found {
-		maxStop, err = sealedChunk.chunk.ReadDataAt(p, off, tsNs)
+	// read from sealed chunks first, oldest seal first so later writes win
+	for _, sealedChunk := range up.sealedChunks[logicChunkIndex] {
+		sealedMaxStop, err := sealedChunk.chunk.ReadDataAt(p, off, tsNs)
 		if err != nil {
 			return maxStop, err
 		}
-		glog.V(4).Infof("%s read sealed memchunk [%d,%d)", up.filepath, off, maxStop)
+		glog.V(4).Infof("%s read sealed memchunk [%d,%d)", up.filepath, off, sealedMaxStop)
+		maxStop = max(maxStop, sealedMaxStop)
 	}
 
 	// read from writable chunks last
@@ -413,9 +414,6 @@ func (up *UploadPipeline) moveToSealed(memChunk PageChunk, logicChunkIndex Logic
 	newCount := atomic.AddInt32(&up.uploaderCount, 1)
 	glog.V(4).Infof("%s uploaderCount %d ++> %d", up.filepath, newCount-1, newCount)
 
-	if oldMemChunk, found := up.sealedChunks[logicChunkIndex]; found {
-		oldMemChunk.FreeReference(fmt.Sprintf("%s replace chunk %d", up.filepath, logicChunkIndex))
-	}
 	sealedChunk := &SealedChunk{
 		chunk: memChunk,
 		// One for the sealedChunks slot, one for the upload below, which
@@ -425,7 +423,10 @@ func (up *UploadPipeline) moveToSealed(memChunk PageChunk, logicChunkIndex Logic
 		accountant:       up.accountant,
 		chunkSize:        up.ChunkSize,
 	}
-	up.sealedChunks[logicChunkIndex] = sealedChunk
+	// A seal of an index whose earlier seal is still uploading joins it rather
+	// than replacing it: until that upload attaches its chunk, the earlier
+	// seal's buffer is the only copy of its bytes readers can reach.
+	up.sealedChunks[logicChunkIndex] = append(up.sealedChunks[logicChunkIndex], sealedChunk)
 	delete(up.writableChunks, logicChunkIndex)
 
 	// unlock before submitting the uploading jobs
@@ -451,16 +452,32 @@ func (up *UploadPipeline) moveToSealed(memChunk PageChunk, logicChunkIndex Logic
 			up.readerCountCond.Wait()
 		}
 
-		// then remove from sealed chunks, unless a later seal took over the
-		// index — deleting that one would hide its dirty pages from readers
-		if up.sealedChunks[logicChunkIndex] == sealedChunk {
-			delete(up.sealedChunks, logicChunkIndex)
-			sealedChunk.FreeReference(fmt.Sprintf("%s unindex chunk %d", up.filepath, logicChunkIndex))
-		}
+		// then unindex the seals of the index that have attached their chunks,
+		// oldest first. A seal stays indexed while an earlier one uploads:
+		// readers lay the earlier seal's bytes over the stored chunks, and
+		// they must not cover the later seal's attached bytes there.
+		sealedChunk.uploaded = true
+		up.unindexUploadedLocked(logicChunkIndex)
 		sealedChunk.FreeReference(fmt.Sprintf("%s finished uploading chunk %d", up.filepath, logicChunkIndex))
 
 	})
 	up.chunksLock.Lock()
+}
+
+// unindexUploadedLocked drops the seals of logicChunkIndex whose uploads
+// attached their chunks, up to the oldest one still uploading.
+func (up *UploadPipeline) unindexUploadedLocked(logicChunkIndex LogicChunkIndex) {
+	seals := up.sealedChunks[logicChunkIndex]
+	n := 0
+	for n < len(seals) && seals[n].uploaded {
+		seals[n].FreeReference(fmt.Sprintf("%s unindex chunk %d", up.filepath, logicChunkIndex))
+		n++
+	}
+	if n == len(seals) {
+		delete(up.sealedChunks, logicChunkIndex)
+	} else if n > 0 {
+		up.sealedChunks[logicChunkIndex] = append([]*SealedChunk(nil), seals[n:]...)
+	}
 }
 
 // EvictOneWritableChunk force-seals one writable chunk so the accountant's
@@ -603,9 +620,11 @@ func (up *UploadPipeline) Shutdown() {
 		up.accountant.Release(up.ChunkSize)
 		delete(up.writableChunks, logicChunkIndex)
 	}
-	for logicChunkIndex, sealedChunk := range up.sealedChunks {
-		// only the slot reference; an in-flight upload frees the chunk itself
-		sealedChunk.FreeReference(fmt.Sprintf("%s uploadpipeline shutdown chunk %d", up.filepath, logicChunkIndex))
+	for logicChunkIndex, seals := range up.sealedChunks {
+		// only the slot references; an in-flight upload frees its chunk itself
+		for _, sealedChunk := range seals {
+			sealedChunk.FreeReference(fmt.Sprintf("%s uploadpipeline shutdown chunk %d", up.filepath, logicChunkIndex))
+		}
 		delete(up.sealedChunks, logicChunkIndex)
 	}
 }
