@@ -52,9 +52,14 @@ func (c *OnDiskCacheLayer) setChunk(needleId types.NeedleId, data []byte) {
 	}
 
 	if c.diskCaches[0].fileSize+int64(len(data)) > c.diskCaches[0].sizeLimit {
-		t, resetErr := c.diskCaches[len(c.diskCaches)-1].Reset()
+		oldest := len(c.diskCaches) - 1
+		t, resetErr := c.diskCaches[oldest].Reset()
 		if resetErr != nil {
-			glog.Errorf("failed to reset cache file %s", c.diskCaches[len(c.diskCaches)-1].fileName)
+			glog.Errorf("failed to reset cache file %s: %v", c.diskCaches[oldest].fileName, resetErr)
+			// Reset shut the volume down before reopening it failed, so its
+			// files and index are gone: drop it, or the next lookup or read
+			// dereferences its nil index.
+			c.diskCaches = c.diskCaches[:oldest]
 			return
 		}
 		for i := len(c.diskCaches) - 1; i > 0; i-- {
