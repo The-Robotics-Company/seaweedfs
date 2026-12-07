@@ -164,6 +164,32 @@ func TestManagerReapsSessionThatDiedBeforeItsFirstKeepalive(t *testing.T) {
 	}
 }
 
+// A renewing mount that churns short locks may hold none when its keepalive
+// ticks, so it sends none for a while. A lock it is granted then must not be
+// reaped with the lease the missed keepalives let lapse: the lease runs from
+// the grant (stress-ng flock, qual-metadata 2026-12-07: a reaped LOCK_EX let a
+// second open of the same process take LOCK_EX too).
+func TestManagerGrantRenewsLeasedSession(t *testing.T) {
+	now := time.Unix(1000, 0)
+	m := NewManagerWithClock(func() time.Time { return now })
+	m.Renew("a", Session{Sid: 1}, Lease{})
+	now = now.Add(20 * time.Second)
+	if _, granted, _ := m.TryLock("a", Range{Start: 0, End: math.MaxUint64, Type: Write, Sid: 1, Owner: 1, IsFlock: true}, Lease{}); !granted {
+		t.Fatal("lock not granted")
+	}
+	now = now.Add(time.Second)
+	if reaped := m.ReapExpired(15 * time.Second); len(reaped) != 0 {
+		t.Fatalf("reaped %v a second after a grant", reaped)
+	}
+	if _, granted, _ := m.TryLock("a", Range{Start: 0, End: math.MaxUint64, Type: Write, Sid: 1, Owner: 2, IsFlock: true}, Lease{}); granted {
+		t.Fatal("a second open got LOCK_EX while the first holds it")
+	}
+	now = now.Add(16 * time.Second)
+	if reaped := m.ReapExpired(15 * time.Second); len(reaped) != 1 || reaped[0] != 1 {
+		t.Fatalf("reaped %v, want session 1 once the TTL passed since its grant", reaped)
+	}
+}
+
 // Mutual exclusion under concurrent whole-file flock churn through the Manager:
 // at most one owner may believe it holds the exclusive lock at any instant.
 func TestManagerConcurrentFlockMutualExclusion(t *testing.T) {

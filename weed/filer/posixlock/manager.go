@@ -37,10 +37,10 @@ type Manager struct {
 
 // sessionState is one session's index and lease state. keys maps each key the
 // session holds locks on to its lease there, which only a scoped session has.
-// lastSeen is an unscoped session's last keepalive, zero until it renews: only
-// renewing sessions are leased as a whole. granted is when an unscoped session
-// that has not renewed yet was first granted a lock: its first keepalive is due
-// within the TTL from then. floors maps a scoped session's grant to the
+// lastSeen is an unscoped session's last keepalive or grant, zero until it
+// renews: only renewing sessions are leased as a whole. granted is when an
+// unscoped session that has not renewed yet was last granted a lock: its first
+// keepalive is due within the TTL from then. floors maps a scoped session's grant to the
 // deadline every live key under it reaches.
 type sessionState struct {
 	keys     map[string]keyLease
@@ -186,11 +186,17 @@ func (m *Manager) TryLock(key string, lk Range, lease Lease) (Range, bool, error
 	m.index(lk.Session(), key)
 	if lk.Principal != "" {
 		m.lease(lk.Session(), key, lease)
-	} else if st := m.sessions[lk.Session()]; st.lastSeen.IsZero() && st.granted.IsZero() {
-		// Counted from the first grant: a mount killed before its first
-		// keepalive (5s) would otherwise hold these locks until the filer
-		// restarts.
+	} else if st := m.sessions[lk.Session()]; st.lastSeen.IsZero() {
+		// Counted from the grant: a mount killed before its first keepalive
+		// (5s) would otherwise hold these locks until the filer restarts.
 		st.granted = m.now()
+	} else {
+		// A grant is a sign of life too. A mount re-asserts only the keys it
+		// holds a lock on when its keepalive ticks, so one that churns short
+		// locks may find none held at three ticks in a row, and its lease would
+		// then lapse under a lock it was just granted: reaped, that lock no
+		// longer blocks another open, and two flock(LOCK_EX) both succeed.
+		st.lastSeen = m.now()
 	}
 	return Range{}, true, nil
 }
