@@ -444,7 +444,7 @@ func TestRejectedReportKeepsTheFilerChannel(t *testing.T) {
 	// attempt's share, so a slow runner cannot time it out on a healthy channel.
 	first := make(chan error, 1)
 	go func() {
-		first <- wfs.callFiler(ctx, false, accessReportTimeout, wfs.option.FilerAddresses[0].ToGrpcAddress(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		first <- wfs.callFiler(ctx, false, accessReportTimeout, true, wfs.option.FilerAddresses[0].ToGrpcAddress(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 			_, err := client.TouchAccessTime(ctx, &filer_pb.TouchAccessTimeRequest{Directory: "/dir", Name: "a", ClientAtimeNs: time.Now().UnixNano()})
 			return err
 		})

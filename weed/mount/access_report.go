@@ -242,7 +242,7 @@ func (wfs *WFS) touchAccessTime(ctx context.Context, path util.FullPath, atimeNs
 				attemptWait = share
 			}
 		}
-		err = wfs.callFiler(ctx, false, attemptWait, addresses[i].ToGrpcAddress(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		err = wfs.callFiler(ctx, false, attemptWait, true, addresses[i].ToGrpcAddress(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 			_, err := client.TouchAccessTime(ctx, req)
 			return err
 		})

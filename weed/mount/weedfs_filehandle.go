@@ -143,7 +143,7 @@ func (wfs *WFS) lookupOwnerEntry(ctx context.Context, path util.FullPath) (*file
 	}
 	var err error
 	if owner := wfs.entryWriteOwner(path); owner != "" {
-		err = wfs.callFiler(ctx, false, wfs.filerRPCWait(), owner.ToGrpcAddress(), lookup)
+		err = wfs.callFiler(ctx, false, wfs.filerRPCWait(), true, owner.ToGrpcAddress(), lookup)
 	} else {
 		err = wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), lookup)
 	}

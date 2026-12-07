@@ -19,8 +19,12 @@ import (
 
 var _ = filer_pb.FilerClient(&WFS{})
 
+// WithFilerClient walks the filers for fn, which runs its RPCs under a
+// context of its own, which this call cannot see:
+// its cancellation, such as an interrupted FUSE request, must not read as a
+// stale channel and close the cached connection every other caller shares.
 func (wfs *WFS) WithFilerClient(streamingMode bool, fn func(filer_pb.SeaweedFilerClient) error) (err error) {
-	return wfs.withFilerClient(context.Background(), streamingMode, wfs.filerRPCWait(), func(_ context.Context, client filer_pb.SeaweedFilerClient) error {
+	return wfs.walkFilers(context.Background(), streamingMode, wfs.filerRPCWait(), false, func(_ context.Context, client filer_pb.SeaweedFilerClient) error {
 		return fn(client)
 	})
 }
@@ -48,6 +52,12 @@ func endsFollowAttempt(err error) bool {
 // timed-out attempt be cancelled without disturbing the shared cached
 // channel's other callers.
 func (wfs *WFS) withFilerClient(ctx context.Context, streamingMode bool, callWait time.Duration, fn func(ctx context.Context, client filer_pb.SeaweedFilerClient) error) (err error) {
+	return wfs.walkFilers(ctx, streamingMode, callWait, true, fn)
+}
+
+// walkFilers is withFilerClient; usesAttemptCtx tells whether fn runs its
+// RPCs under the attempt context it is handed.
+func (wfs *WFS) walkFilers(ctx context.Context, streamingMode bool, callWait time.Duration, usesAttemptCtx bool, fn func(ctx context.Context, client filer_pb.SeaweedFilerClient) error) (err error) {
 
 	return util.RetryOnError("filer grpc", isRetryableFilerCall, func() error {
 
@@ -56,7 +66,7 @@ func (wfs *WFS) withFilerClient(ctx context.Context, streamingMode bool, callWai
 		for x := 0; x < n; x++ {
 
 			filerGrpcAddress := wfs.option.FilerAddresses[i].ToGrpcAddress()
-			err = wfs.callFiler(ctx, streamingMode, callWait, filerGrpcAddress, fn)
+			err = wfs.callFiler(ctx, streamingMode, callWait, usesAttemptCtx, filerGrpcAddress, fn)
 
 			if err != nil {
 				// glog.V(0).Infof("WithFilerClient %d %v: %v", x, filerGrpcAddress, err)
@@ -104,7 +114,11 @@ func (wfs *WFS) filerRPCWait() time.Duration {
 // returning: a slow attempt must not overlap the next filer's run of the
 // same closure and clobber the caller's shared result variables. A callback
 // that ignored the attempt context is forced out by dropping the channel.
-func (wfs *WFS) callFiler(ctx context.Context, streamingMode bool, callWait time.Duration, filerGrpcAddress string, fn func(ctx context.Context, client filer_pb.SeaweedFilerClient) error) error {
+//
+// Only when fn runs under the attempt context can a Canceled or
+// DeadlineExceeded be told apart from a stale channel; otherwise the channel
+// is judged with no context at all, as pb.WithGrpcClient asks.
+func (wfs *WFS) callFiler(ctx context.Context, streamingMode bool, callWait time.Duration, usesAttemptCtx bool, filerGrpcAddress string, fn func(ctx context.Context, client filer_pb.SeaweedFilerClient) error) error {
 	if streamingMode {
 		return pb.WithGrpcClient(ctx, streamingMode, wfs.signature, func(grpcConnection *grpc.ClientConn) error {
 			return fn(ctx, wfs.newFilerClient(grpcConnection))
@@ -117,9 +131,13 @@ func (wfs *WFS) callFiler(ctx context.Context, streamingMode bool, callWait time
 	}
 	defer cancel()
 
+	rpcCtx := attemptCtx
+	if !usesAttemptCtx {
+		rpcCtx = context.Background()
+	}
 	done := make(chan error, 1)
 	go func() {
-		done <- pb.WithGrpcClient(attemptCtx, streamingMode, wfs.signature, func(grpcConnection *grpc.ClientConn) error {
+		done <- pb.WithGrpcClient(rpcCtx, streamingMode, wfs.signature, func(grpcConnection *grpc.ClientConn) error {
 			return fn(attemptCtx, wfs.newFilerClient(grpcConnection))
 		}, filerGrpcAddress, false, wfs.option.GrpcDialOption)
 	}()
