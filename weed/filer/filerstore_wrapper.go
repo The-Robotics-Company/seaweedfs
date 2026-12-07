@@ -334,14 +334,7 @@ func (fsw *FilerStoreWrapper) DeleteEntry(ctx context.Context, fp util.FullPath)
 	if existingEntry == nil {
 		return nil
 	}
-	if err := actualStore.DeleteEntry(ctx, fp); err != nil {
-		return err
-	}
-	if ctx.Value("OP") != "MV" {
-		// a rename takes the name, link and all, elsewhere
-		fsw.dropLink(ctx, fp, existingEntry.HardLinkId)
-	}
-	return nil
+	return fsw.deleteName(ctx, actualStore, fp, existingEntry.HardLinkId)
 }
 
 func (fsw *FilerStoreWrapper) DeleteOneEntry(ctx context.Context, existingEntry *Entry) (err error) {
@@ -356,14 +349,52 @@ func (fsw *FilerStoreWrapper) DeleteOneEntry(ctx context.Context, existingEntry 
 		stats.FilerStoreHistogram.WithLabelValues(actualStore.GetName(), "delete").Observe(time.Since(start).Seconds())
 	}()
 
-	if err := actualStore.DeleteEntry(ctx, existingEntry.FullPath); err != nil {
-		return err
+	return fsw.deleteName(ctx, actualStore, existingEntry.FullPath, existingEntry.HardLinkId)
+}
+
+// deleteName deletes the name at fp and takes it off hardLinkId, its file's
+// hard link, if it has one. A rename takes the name, link and all, elsewhere.
+//
+// Where the default store holds the name and no transaction of the caller's
+// is open, the delete and the count go in one transaction of the store's: a
+// filer that died between the two left the name deleted and still counted,
+// and the client's delete sent again found no name to take off. The file's
+// record and chunks then outlived its last name (qual-soak, a filer killed
+// under fsstress). A store without real transactions keeps that window.
+func (fsw *FilerStoreWrapper) deleteName(ctx context.Context, actualStore FilerStore, fp util.FullPath, hardLinkId HardLinkId) error {
+	if len(hardLinkId) == 0 || ctx.Value("OP") == "MV" {
+		return actualStore.DeleteEntry(ctx, fp)
 	}
-	if ctx.Value("OP") != "MV" {
-		// a rename takes the name, link and all, elsewhere
-		fsw.dropLink(ctx, existingEntry.FullPath, existingEntry.HardLinkId)
+	refusing := fsw.refusesConflictingCommits(fp)
+	if ctx.Value(storeTransactionKey{}) != nil || !refusing && !fsw.transactionCovers(fp) {
+		if err := actualStore.DeleteEntry(ctx, fp); err != nil {
+			return err
+		}
+		fsw.dropLink(ctx, fp, hardLinkId)
+		return nil
 	}
-	return nil
+	both := func(ctx context.Context) error {
+		if err := actualStore.DeleteEntry(ctx, fp); err != nil {
+			return err
+		}
+		return fsw.deleteHardLink(ctx, hardLinkId)
+	}
+	// a store refusing conflicting commits runs the change in a transaction
+	// of its own (commitLinkRecord), and again after a refusal
+	return fsw.lockLinkRecord(ctx, hardLinkId, func(ctx context.Context) error {
+		if refusing {
+			return both(ctx)
+		}
+		txCtx, err := fsw.BeginTransaction(ctx)
+		if err != nil {
+			return err
+		}
+		if err = both(txCtx); err != nil {
+			fsw.RollbackTransaction(txCtx)
+			return err
+		}
+		return fsw.CommitTransaction(txCtx)
+	}, nil)
 }
 
 func (fsw *FilerStoreWrapper) DeleteFolderChildren(ctx context.Context, fp util.FullPath) (err error) {
