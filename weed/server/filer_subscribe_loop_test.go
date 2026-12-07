@@ -183,8 +183,6 @@ type subscribeHarness struct {
 	stopped bool
 }
 
-const testFilerIdSuffix = "0000abcd"
-
 func newSubscribeHarness(t *testing.T) *subscribeHarness {
 	// Shrink the timing knobs so parks and retries run at test speed.
 	prevRetry, prevWarn, prevStall := unflushedGapRetryInterval, gapStallWarnInterval, maxGapStall
@@ -285,7 +283,7 @@ func (h *subscribeHarness) flushToStore(lb *log_buffer.LogBuffer, startTime, sto
 	// volumes: one chunk per flushed window, named for the window start minute.
 	startTime, stopTime = startTime.UTC(), stopTime.UTC()
 	targetFile := fmt.Sprintf("%s/%04d-%02d-%02d/%02d-%02d.%s", filer.SystemLogDir,
-		startTime.Year(), startTime.Month(), startTime.Day(), startTime.Hour(), startTime.Minute(), testFilerIdSuffix)
+		startTime.Year(), startTime.Month(), startTime.Day(), startTime.Hour(), startTime.Minute(), h.f.LogFileFilerId())
 	data := append([]byte(nil), buf...)
 	fileId := h.vol.put(data)
 

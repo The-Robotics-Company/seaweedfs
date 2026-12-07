@@ -947,7 +947,7 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 					diskPassProvenTsNs = refsStopTsNs
 				}
 				if refsStopTsNs > lastReadTime.Time.UnixNano() {
-					processedTsNs, isDone, readPersistedLogErr = fs.chunkDiskPass(ctx, sender, lastReadTime, refsStopTsNs, sentRefs, nil)
+					processedTsNs, isDone, readPersistedLogErr = fs.chunkDiskPass(ctx, sender, lastReadTime, refsStopTsNs, 0, sentRefs, nil)
 				} else {
 					processedTsNs, isDone, readPersistedLogErr = 0, false, nil
 				}
@@ -1337,10 +1337,26 @@ func (fs *FilerServer) subscribeLocalMetadata(req *filer_pb.SubscribeMetadataReq
 			// Record the position we are about to read from
 			lastDiskReadTsNs = currentReadTsNs
 			glog.V(4).Infof("read on disk %v local subscribe %s from %+v (lastFlushed: %v)", clientName, req.PathPrefix, lastReadTime, time.Unix(0, currentFlushTsNs))
+			// On a shared store the log directory holds every filer's files,
+			// and the newest entry among them can be past events this filer
+			// holds only in memory: another filer flushed later, or its clock
+			// runs ahead. The memory pass starts at the disk cursor, so the
+			// cursor stops where this filer's own log is complete on disk,
+			// sampled before the listing, or at the last entry of its own
+			// files the pass delivered.
+			cursorCapTsNs := max(lastReadTime.Time.UnixNano(), fs.filer.LocalOnDiskThroughTsNs(time.Now().UnixNano()))
 			if req.ClientSupportsMetadataChunks {
-				processedTsNs, isDone, readPersistedLogErr = fs.chunkDiskPass(ctx, sender, lastReadTime, req.UntilNs, sentRefs, upgradeOnRemotePeer)
+				processedTsNs, isDone, readPersistedLogErr = fs.chunkDiskPass(ctx, sender, lastReadTime, req.UntilNs, cursorCapTsNs, sentRefs, upgradeOnRemotePeer)
 			} else {
-				processedTsNs, isDone, readPersistedLogErr = fs.filer.ReadPersistedLogBuffer(ctx, lastReadTime, req.UntilNs, eachLogEntryFn)
+				// Entries past the cap are left to the memory pass, own ones,
+				// and to their own filers' streams, the others'.
+				processedTsNs, isDone, readPersistedLogErr = fs.filer.ReadPersistedLogBuffer(ctx, lastReadTime, req.UntilNs, func(logEntry *filer_pb.LogEntry) (bool, error) {
+					if logEntry.TsNs > cursorCapTsNs {
+						return false, nil
+					}
+					return eachLogEntryFn(logEntry)
+				})
+				processedTsNs = min(processedTsNs, cursorCapTsNs)
 			}
 			if readPersistedLogErr != nil {
 				if errors.Is(readPersistedLogErr, errAggregationUpgrade) {
@@ -1618,7 +1634,7 @@ func (fs *FilerServer) maybeSendIdleHeartbeat(req *filer_pb.SubscribeMetadataReq
 // empty-notification marker: both chunk consumers buffer refs until a non-ref
 // message, so an idle source would otherwise strand the backlog in the
 // client's pending list until the next mutation.
-func (fs *FilerServer) chunkDiskPass(ctx context.Context, sender metadataStreamSender, startPos log_buffer.MessagePosition, untilNs int64, sent map[string]sentRefState, upgradeOnRemotePeer <-chan struct{}) (processedTsNs int64, isDone bool, err error) {
+func (fs *FilerServer) chunkDiskPass(ctx context.Context, sender metadataStreamSender, startPos log_buffer.MessagePosition, untilNs, cursorCapTsNs int64, sent map[string]sentRefState, upgradeOnRemotePeer <-chan struct{}) (processedTsNs int64, isDone bool, err error) {
 	collected, _, err := fs.filer.CollectLogFileRefs(ctx, startPos, untilNs)
 	if err != nil {
 		return 0, false, err
@@ -1645,6 +1661,7 @@ func (fs *FilerServer) chunkDiskPass(ctx context.Context, sender metadataStreamS
 	// the marker never claims events the client will not apply, and it cannot
 	// fail: a dead volume must not block the transition the client waits on.
 	cursorTsNs := startPos.Time.UnixNano()
+	ownTailTsNs := cursorTsNs
 	refsPerFiler := make(map[string][]*filer_pb.LogFileChunkRef, 2)
 	for _, ref := range refs {
 		refsPerFiler[ref.FilerId] = append(refsPerFiler[ref.FilerId], ref)
@@ -1653,6 +1670,9 @@ func (fs *FilerServer) chunkDiskPass(ctx context.Context, sender metadataStreamS
 		tailTsNs, answeredFileTsNs, ok, complete := fs.filer.LastShippedLogEntryTsNsForFiler(filerRefs)
 		if ok && tailTsNs > cursorTsNs {
 			cursorTsNs = tailTsNs
+		}
+		if ok && filerId == fs.filer.LogFileFilerId() {
+			ownTailTsNs = max(ownTailTsNs, tailTsNs)
 		}
 		// Refs the cursor did not reach must re-ship on a later pass: their
 		// content sits above the marker, and sent-state that outlives a
@@ -1668,6 +1688,12 @@ func (fs *FilerServer) chunkDiskPass(ctx context.Context, sender metadataStreamS
 				delete(sent, sentRefKey(filerId, ref.FileTsNs))
 			}
 		}
+	}
+	// A nonzero cursorCapTsNs bounds the marker for a memory pass that serves
+	// only this filer's own log (see subscribeLocalMetadata); the client has
+	// this filer's shipped entries, so the marker may still reach the last.
+	if cursorCapTsNs != 0 && cursorTsNs > cursorCapTsNs {
+		cursorTsNs = max(cursorCapTsNs, ownTailTsNs)
 	}
 	// A file selected before the bound can hold entries past it. The client
 	// filters those but adopts the marker as its checkpoint, so an unclamped
