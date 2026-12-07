@@ -927,6 +927,9 @@ message Lock {
     bool is_backup = 6;
     int64 seq = 7;
     string prev_renew_token = 8;
+    // Time left on the lease when sent. The receiver sets its expiry from its
+    // own clock; expired_at_ns, on the sender's clock, is for older filers.
+    optional int64 remaining_ns = 9;
 }
 message TransferLocksRequest {
     repeated Lock locks = 1;
@@ -942,6 +945,8 @@ message ReplicateLockRequest {
     bool is_unlock = 6;
     int64 seq = 7;
     string prev_renew_token = 8;
+    // As Lock.remaining_ns.
+    optional int64 remaining_ns = 9;
 }
 message ReplicateLockResponse {
 }

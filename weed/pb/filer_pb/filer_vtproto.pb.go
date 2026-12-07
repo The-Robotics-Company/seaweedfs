@@ -5883,6 +5883,11 @@ func (m *Lock) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
 	}
+	if m.RemainingNs != nil {
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(*m.RemainingNs))
+		i--
+		dAtA[i] = 0x48
+	}
 	if len(m.PrevRenewToken) > 0 {
 		i -= len(m.PrevRenewToken)
 		copy(dAtA[i:], m.PrevRenewToken)
@@ -6046,6 +6051,11 @@ func (m *ReplicateLockRequest) MarshalToSizedBufferVT(dAtA []byte) (int, error) 
 	if m.unknownFields != nil {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
+	}
+	if m.RemainingNs != nil {
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(*m.RemainingNs))
+		i--
+		dAtA[i] = 0x48
 	}
 	if len(m.PrevRenewToken) > 0 {
 		i -= len(m.PrevRenewToken)
@@ -9240,6 +9250,9 @@ func (m *Lock) SizeVT() (n int) {
 	if l > 0 {
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
+	if m.RemainingNs != nil {
+		n += 1 + protohelpers.SizeOfVarint(uint64(*m.RemainingNs))
+	}
 	n += len(m.unknownFields)
 	return n
 }
@@ -9303,6 +9316,9 @@ func (m *ReplicateLockRequest) SizeVT() (n int) {
 	l = len(m.PrevRenewToken)
 	if l > 0 {
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
+	}
+	if m.RemainingNs != nil {
+		n += 1 + protohelpers.SizeOfVarint(uint64(*m.RemainingNs))
 	}
 	n += len(m.unknownFields)
 	return n
@@ -25683,6 +25699,26 @@ func (m *Lock) UnmarshalVT(dAtA []byte) error {
 			}
 			m.PrevRenewToken = string(dAtA[iNdEx:postIndex])
 			iNdEx = postIndex
+		case 9:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field RemainingNs", wireType)
+			}
+			var v int64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.RemainingNs = &v
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])
@@ -26075,6 +26111,26 @@ func (m *ReplicateLockRequest) UnmarshalVT(dAtA []byte) error {
 			}
 			m.PrevRenewToken = string(dAtA[iNdEx:postIndex])
 			iNdEx = postIndex
+		case 9:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field RemainingNs", wireType)
+			}
+			var v int64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.RemainingNs = &v
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])

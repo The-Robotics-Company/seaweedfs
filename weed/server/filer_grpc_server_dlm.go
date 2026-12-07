@@ -160,8 +160,9 @@ func (fs *FilerServer) FindLockOwner(ctx context.Context, req *filer_pb.FindLock
 // Preserves generation/seq and re-replicates to this node's backup.
 func (fs *FilerServer) TransferLocks(ctx context.Context, req *filer_pb.TransferLocksRequest) (*filer_pb.TransferLocksResponse, error) {
 
+	now := time.Now()
 	for _, lock := range req.Locks {
-		fs.filer.Dlm.InsertLock(lock.Name, lock.ExpiredAtNs, lock.RenewToken, lock.PrevRenewToken, lock.Owner, lock.Generation, lock.Seq)
+		fs.filer.Dlm.InsertLock(lock.Name, localLeaseExpiry(lock.ExpiredAtNs, lock.RemainingNs, now), lock.RenewToken, lock.PrevRenewToken, lock.Owner, lock.Generation, lock.Seq)
 	}
 
 	return &filer_pb.TransferLocksResponse{}, nil
@@ -171,14 +172,57 @@ func (fs *FilerServer) TransferLocks(ctx context.Context, req *filer_pb.Transfer
 // ReplicateLock handles lock replication from a primary to this backup node.
 // Uses seq for causal ordering — rejects stale mutations.
 func (fs *FilerServer) ReplicateLock(ctx context.Context, req *filer_pb.ReplicateLockRequest) (*filer_pb.ReplicateLockResponse, error) {
+	expiredAtNs := localLeaseExpiry(req.ExpiredAtNs, req.RemainingNs, time.Now())
 	if req.IsUnlock {
-		fs.filer.Dlm.RemoveBackupLockIfSeq(req.Name, req.Generation, req.Seq, req.RenewToken, req.ExpiredAtNs)
+		fs.filer.Dlm.RemoveBackupLockIfSeq(req.Name, req.Generation, req.Seq, req.RenewToken, expiredAtNs)
 		glog.V(4).Infof("FILER REPLICATE: removed backup lock %s generation=%d seq=%d", req.Name, req.Generation, req.Seq)
 	} else {
-		fs.filer.Dlm.InsertBackupLock(req.Name, req.ExpiredAtNs, req.RenewToken, req.PrevRenewToken, req.Owner, req.Generation, req.Seq)
+		fs.filer.Dlm.InsertBackupLock(req.Name, expiredAtNs, req.RenewToken, req.PrevRenewToken, req.Owner, req.Generation, req.Seq)
 		glog.V(4).Infof("FILER REPLICATE: inserted backup lock %s owner=%s generation=%d seq=%d", req.Name, req.Owner, req.Generation, req.Seq)
 	}
 	return &filer_pb.ReplicateLockResponse{}, nil
+}
+
+// Lease expiries are absolute times on the clock of the filer that set them.
+// Copies to other filers carry the time left as well, so a clock offset
+// between filers neither expires a backup early, which would let a second
+// holder in after failover, nor keeps a dead holder's lease alive longer.
+
+// leaseRemaining is the time left at now on a lease expiring at expiredAtNs.
+func leaseRemaining(expiredAtNs int64, now time.Time) *int64 {
+	remaining := expiredAtNs - now.UnixNano()
+	return &remaining
+}
+
+// localLeaseExpiry returns a received lease's expiry on this filer's clock. A
+// filer older than remaining_ns sends only the expiry on its own clock.
+func localLeaseExpiry(expiredAtNs int64, remainingNs *int64, now time.Time) int64 {
+	if remainingNs == nil {
+		return expiredAtNs
+	}
+	return now.UnixNano() + *remainingNs
+}
+
+func transferLocksRequest(lock *lock_manager.Lock, now time.Time) *filer_pb.TransferLocksRequest {
+	return &filer_pb.TransferLocksRequest{Locks: []*filer_pb.Lock{{
+		Name: lock.Key, RenewToken: lock.Token, PrevRenewToken: lock.PrevToken,
+		ExpiredAtNs: lock.ExpiredAtNs, RemainingNs: leaseRemaining(lock.ExpiredAtNs, now),
+		Owner: lock.Owner, Generation: lock.Generation, Seq: lock.Seq,
+	}}}
+}
+
+func replicateLockRequest(key string, expiredAtNs int64, token, prevToken, owner string, generation, seq int64, isUnlock bool, now time.Time) *filer_pb.ReplicateLockRequest {
+	return &filer_pb.ReplicateLockRequest{
+		Name:           key,
+		RenewToken:     token,
+		PrevRenewToken: prevToken,
+		ExpiredAtNs:    expiredAtNs,
+		RemainingNs:    leaseRemaining(expiredAtNs, now),
+		Owner:          owner,
+		Generation:     generation,
+		Seq:            seq,
+		IsUnlock:       isUnlock,
+	}
 }
 
 // OnDlmChangeSnapshot is called when the lock ring topology changes.
@@ -226,10 +270,7 @@ func (fs *FilerServer) SetupDlmReplication() {
 		ctx, cancel := context.WithTimeout(fs.dlmHandoffCtx, 5*time.Second)
 		defer cancel()
 		err := pb.WithFilerClient(false, 0, server, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-			_, err := client.TransferLocks(fs.peerContext(ctx), &filer_pb.TransferLocksRequest{Locks: []*filer_pb.Lock{{
-				Name: lock.Key, RenewToken: lock.Token, PrevRenewToken: lock.PrevToken,
-				ExpiredAtNs: lock.ExpiredAtNs, Owner: lock.Owner, Generation: lock.Generation, Seq: lock.Seq,
-			}}})
+			_, err := client.TransferLocks(fs.peerContext(ctx), transferLocksRequest(lock, time.Now()))
 			return err
 		})
 		return err
@@ -238,16 +279,7 @@ func (fs *FilerServer) SetupDlmReplication() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		err := pb.WithFilerClient(false, 0, server, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-			_, err := client.ReplicateLock(fs.peerContext(ctx), &filer_pb.ReplicateLockRequest{
-				Name:           key,
-				RenewToken:     token,
-				PrevRenewToken: prevToken,
-				ExpiredAtNs:    expiredAtNs,
-				Owner:          owner,
-				Generation:     generation,
-				Seq:            seq,
-				IsUnlock:       isUnlock,
-			})
+			_, err := client.ReplicateLock(fs.peerContext(ctx), replicateLockRequest(key, expiredAtNs, token, prevToken, owner, generation, seq, isUnlock, time.Now()))
 			return err
 		})
 		if err != nil {
