@@ -43,10 +43,18 @@ func (m *assignMaster) Assign(ctx context.Context, req *master_pb.AssignRequest)
 
 type receivedPiece struct {
 	contentEncoding string
+	fsync           string
 	body            []byte
 }
 
 func uploadMetaLogPiece(t *testing.T, data []byte) (*master_pb.AssignRequest, receivedPiece, *operation.UploadResult) {
+	t.Helper()
+	return uploadMetaLogPieceUnder(t, NewFilerConf(), data)
+}
+
+// uploadMetaLogPieceUnder uploads data as a metadata log piece by a filer
+// whose filer.conf is conf.
+func uploadMetaLogPieceUnder(t *testing.T, conf *FilerConf, data []byte) (*master_pb.AssignRequest, receivedPiece, *operation.UploadResult) {
 	t.Helper()
 	received := make(chan receivedPiece, 1)
 	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -56,7 +64,7 @@ func uploadMetaLogPiece(t *testing.T, data []byte) (*master_pb.AssignRequest, re
 		require.NoError(t, err)
 		body, err := io.ReadAll(p)
 		require.NoError(t, err)
-		received <- receivedPiece{contentEncoding: p.Header.Get("Content-Encoding"), body: body}
+		received <- receivedPiece{contentEncoding: p.Header.Get("Content-Encoding"), fsync: r.URL.Query().Get("fsync"), body: body}
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(operation.UploadResult{Size: uint32(len(body))})
 	}))
@@ -69,6 +77,7 @@ func uploadMetaLogPiece(t *testing.T, data []byte) (*master_pb.AssignRequest, re
 	}
 	f, _ := newFilerWithMaster(t, master)
 	f.GrpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	f.FilerConf = conf
 
 	_, uploadResult, err := f.assignAndUpload(context.Background(), string(appendTestLog), data)
 	require.NoError(t, err)
@@ -108,6 +117,36 @@ func metaLogRecords(t *testing.T, n int) []byte {
 		buf = append(buf, record...)
 	}
 	return buf
+}
+
+// A metadata log piece is synced to disk when the storage rule over the log
+// says fsync, like a file written there: otherwise two replicas that lose
+// power together lose the piece, and the log loses its events.
+func TestMetaLogPieceFollowsTheFsyncRule(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		rules []*filer_pb.FilerConf_PathConf
+		want  string
+	}{
+		{name: "no rule", want: ""},
+		{name: "fsync on /", rules: []*filer_pb.FilerConf_PathConf{{LocationPrefix: "/", Fsync: proto.Bool(true)}}, want: "true"},
+		{name: "fsync on the log", rules: []*filer_pb.FilerConf_PathConf{{LocationPrefix: "/topics/.system/log/", Fsync: proto.Bool(true)}}, want: "true"},
+		{name: "log rule turns fsync off", rules: []*filer_pb.FilerConf_PathConf{
+			{LocationPrefix: "/", Fsync: proto.Bool(true)},
+			{LocationPrefix: "/topics/.system/log/", Fsync: proto.Bool(false)},
+		}, want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := NewFilerConf()
+			for _, rule := range tc.rules {
+				require.NoError(t, conf.SetLocationConf(rule))
+			}
+
+			_, piece, _ := uploadMetaLogPieceUnder(t, conf, []byte("x"))
+
+			assert.Equal(t, tc.want, piece.fsync)
+		})
+	}
 }
 
 func TestMetaLogPieceUploadsCompressed(t *testing.T) {
