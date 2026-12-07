@@ -325,6 +325,8 @@ func IsFilerVerdict(err error) bool {
 // filer has no FilerError_READ_ONLY in CreateEntryResponse. It fails the create
 // with a status-less error instead: codes.Unknown over unary gRPC, or a bare
 // message over StreamMutateEntry. The text is the only thing left to match.
+// A rename into a read-only path fails the same way, as no rename response
+// carries an error code.
 func LegacyReadOnlyError(msg string) error {
 	if msg != ErrReadOnly.Error() && !strings.HasPrefix(msg, ErrReadOnly.Error()+": ") {
 		return nil

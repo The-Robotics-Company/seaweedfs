@@ -266,6 +266,9 @@ func (m *streamMutateMux) Rename(ctx context.Context, req *filer_pb.StreamRename
 				}
 			}
 			if resp.IsLast {
+				if readOnly := filer_pb.LegacyReadOnlyError(resp.Error); readOnly != nil {
+					return readOnly
+				}
 				if resp.Error != "" {
 					return &streamMutateError{
 						msg:   resp.Error,

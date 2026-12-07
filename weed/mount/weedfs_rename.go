@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -17,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc/status"
 )
 
 // doRename tries the streaming mux first, falling back to unary on transport errors.
@@ -64,6 +64,11 @@ func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntr
 				}
 				if ctx.Err() == nil && streamCtx.Err() != nil {
 					return fmt.Errorf("dir Rename %s => %s: no event for %s", oldPath, newPath, wfs.filerRPCWait())
+				}
+				if st, ok := status.FromError(recvErr); ok {
+					if readOnly := filer_pb.LegacyReadOnlyError(st.Message()); readOnly != nil {
+						return fmt.Errorf("dir Rename %s => %s: %w", oldPath, newPath, readOnly)
+					}
 				}
 				return fmt.Errorf("dir Rename %s => %s receive: %v", oldPath, newPath, recvErr)
 			}
@@ -457,18 +462,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	}()
 	if err != nil {
 		glog.V(0).Infof("Rename %s => %s: %v", oldPath, newPath, err)
-		// Map error strings to FUSE status codes. String matching is used
-		// instead of raw errno to stay portable across platforms (errno
-		// numeric values differ between Linux and macOS).
-		msg := err.Error()
-		if strings.Contains(msg, "not found") || strings.Contains(msg, filer_pb.ErrNotFound.Error()) {
-			return fuse.Status(syscall.ENOENT)
-		} else if strings.Contains(msg, "not empty") {
-			return fuse.Status(syscall.ENOTEMPTY)
-		} else if strings.Contains(msg, "not directory") {
-			return fuse.ENOTDIR
-		}
-		return fuse.EIO
+		return renameErrorToFuseStatus(err)
 	}
 	wfs.inodeToPath.TouchDirectory(oldDir)
 	wfs.inodeToPath.TouchDirectory(newDir)

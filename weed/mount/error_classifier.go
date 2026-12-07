@@ -97,6 +97,25 @@ func entryCreateErrorToFuseStatus(err error) fuse.Status {
 	return fuse.EIO
 }
 
+// renameErrorToFuseStatus maps a failed rename to the status returned to the
+// kernel. A target under a read-only rule is refused like a create there.
+// Other failures are matched by their text, not by the filer's errno, whose
+// values differ between Linux and macOS.
+func renameErrorToFuseStatus(err error) fuse.Status {
+	if errors.Is(err, filer_pb.ErrReadOnly) {
+		return readOnlyStatus
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "not found") || strings.Contains(msg, filer_pb.ErrNotFound.Error()) {
+		return fuse.Status(syscall.ENOENT)
+	} else if strings.Contains(msg, "not empty") {
+		return fuse.Status(syscall.ENOTEMPTY)
+	} else if strings.Contains(msg, "not directory") {
+		return fuse.ENOTDIR
+	}
+	return fuse.EIO
+}
+
 // isRetryableFilerError reports whether a filer RPC error looks transient
 // enough to retry. It takes a conservative whitelist approach: only errors
 // that clearly describe a permanent application-level failure
