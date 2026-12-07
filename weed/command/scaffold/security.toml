@@ -62,6 +62,11 @@ expires_after_seconds = 10           # seconds
 # Env: WEED_JWT_SIGNING_PREVIOUS_KEY, WEED_JWT_SIGNING_READ_PREVIOUS_KEY,
 # WEED_JWT_FILER_SIGNING_PREVIOUS_KEY, WEED_JWT_FILER_SIGNING_READ_PREVIOUS_KEY
 previous_key = ""
+# Clock-skew allowance for volume server checks of write and read tokens
+# ([jwt.signing.read] too). Tokens live only expires_after_seconds, so without
+# it a larger clock difference between signer and volume server rejects every
+# request. Negative means zero.
+# clock_leeway_seconds = 30
 
 # by default, if the signing key above is set, the Volume UI over HTTP is disabled.
 # by setting ui.access to true, you can re-enable the Volume UI. Despite

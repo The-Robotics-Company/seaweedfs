@@ -428,7 +428,7 @@ func (vs *VolumeServer) checkJwtAuthorizationWithKey(r *http.Request, vid, fid s
 		return false
 	}
 
-	token, err := security.DecodeJwt(signingKey, tokenStr, &security.SeaweedFileIdClaims{}, previousSigningKey)
+	token, err := security.DecodeJwtWith(signingKey, previousSigningKey, tokenStr, &security.SeaweedFileIdClaims{}, time.Duration(vs.jwtClockLeeway.Load()))
 	if err != nil {
 		glog.V(1).Infof("jwt verification error from %s: %v", r.RemoteAddr, err)
 		return false

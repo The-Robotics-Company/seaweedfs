@@ -53,6 +53,9 @@ type VolumeServer struct {
 	store               *storage.Store
 	guard               *security.Guard
 	grpcDialOption      grpc.DialOption
+	// jwtClockLeeway is the clock skew, in nanoseconds, allowed when
+	// verifying read and write JWTs (jwt.signing.clock_leeway_seconds).
+	jwtClockLeeway atomic.Int64
 
 	// leaderLostAt is when a stream a leader had answered last ended, in Unix
 	// nanoseconds. For a pulse after that the loop also reconnects promptly:
@@ -168,6 +171,7 @@ func NewVolumeServer(adminMux, publicMux *http.ServeMux, ip string,
 	vs.store.MasterFn = vs.getCurrentMaster
 	vs.store.SetSyncBatchOption(syncBatch)
 	vs.guard = security.NewGuard(whiteList, signingKey, expiresAfterSec, readSigningKey, readExpiresAfterSec, v.GetString("jwt.signing.previous_key"), v.GetString("jwt.signing.read.previous_key"))
+	vs.loadJwtClockLeeway(v)
 
 	handleStaticResources(adminMux)
 	adminMux.HandleFunc("/status", requestIDMiddleware(vs.statusHandler))
@@ -222,6 +226,19 @@ func (vs *VolumeServer) Reload() {
 	v := util.GetViper()
 	vs.guard.UpdateWhiteList(append(vs.whiteList, util.StringSplit(v.GetString("guard.white_list"), ",")...))
 	vs.guard.ReloadSigningKeys("jwt.signing")
+	vs.loadJwtClockLeeway(v)
+}
+
+// loadJwtClockLeeway reads jwt.signing.clock_leeway_seconds. Tokens live only
+// expires_after_seconds, so without leeway a clock step that long between the
+// signer and this server rejects every read or write; negative means zero.
+func (vs *VolumeServer) loadJwtClockLeeway(v *util.ViperProxy) {
+	v.SetDefault("jwt.signing.clock_leeway_seconds", 30)
+	leeway := time.Duration(v.GetInt("jwt.signing.clock_leeway_seconds")) * time.Second
+	if leeway < 0 {
+		leeway = 0
+	}
+	vs.jwtClockLeeway.Store(int64(leeway))
 }
 
 // Returns whether a volume server is in maintenance (i.e. read-only) mode.
