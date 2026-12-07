@@ -105,6 +105,9 @@ type metaLogInflight struct {
 	stamped     map[int64]int
 	lastStampNs int64
 	lastClaimNs int64
+	// firstStampNs is the first stamp of this process: the sequence only
+	// rises, so every event it logs is at or above it.
+	firstStampNs int64
 }
 
 // stamp assigns the event timestamp and registers it as in flight. Stamps
@@ -140,6 +143,9 @@ func (t *metaLogInflight) nextLocked() int64 {
 		tsNs = floor + 1
 	}
 	t.lastStampNs = tsNs
+	if t.firstStampNs == 0 {
+		t.firstStampNs = tsNs
+	}
 	return tsNs
 }
 
@@ -228,6 +234,22 @@ func (f *Filer) LocalFlushedThroughTsNs(nowNs int64) int64 {
 	claim := f.metaLogInflight.claimThrough(nowNs)
 	if buffered := f.LocalMetaLogBuffer.FlushedThroughTsNs(nowNs); buffered < claim {
 		claim = buffered
+	}
+	return claim
+}
+
+// LocalOnDiskThroughTsNs reports the timestamp through which every event this
+// process logged is on disk: LocalFlushedThroughTsNs, or just below the
+// process's first stamp when that is higher, since an event below it was
+// logged by another process and is on disk or nowhere. A filer that has not
+// flushed yet claims through its start, not through nothing.
+func (f *Filer) LocalOnDiskThroughTsNs(nowNs int64) int64 {
+	claim := f.LocalFlushedThroughTsNs(nowNs)
+	f.metaLogInflight.Lock()
+	firstStampNs := f.metaLogInflight.firstStampNs
+	f.metaLogInflight.Unlock()
+	if firstStampNs > 0 && firstStampNs-1 > claim {
+		return firstStampNs - 1
 	}
 	return claim
 }
@@ -389,6 +411,12 @@ func volumeFileSizeLimit(err error) int {
 	return limit
 }
 
+// LogFileFilerId is the filer id this process names its metadata log files
+// with, the suffix getFilerId reads back.
+func (f *Filer) LogFileFilerId() string {
+	return fmt.Sprintf("%08x", f.UniqueFilerId)
+}
+
 func (f *Filer) logFlushFunc(logBuffer *log_buffer.LogBuffer, startTime, stopTime time.Time, buf []byte, minOffset, maxOffset int64) {
 
 	if len(buf) == 0 {
@@ -397,8 +425,8 @@ func (f *Filer) logFlushFunc(logBuffer *log_buffer.LogBuffer, startTime, stopTim
 
 	startTime, stopTime = startTime.UTC(), stopTime.UTC()
 
-	targetFile := fmt.Sprintf("%s/%04d-%02d-%02d/%02d-%02d.%08x", SystemLogDir,
-		startTime.Year(), startTime.Month(), startTime.Day(), startTime.Hour(), startTime.Minute(), f.UniqueFilerId,
+	targetFile := fmt.Sprintf("%s/%04d-%02d-%02d/%02d-%02d.%s", SystemLogDir,
+		startTime.Year(), startTime.Month(), startTime.Day(), startTime.Hour(), startTime.Minute(), f.LogFileFilerId(),
 		// startTime.Second(), startTime.Nanosecond(),
 	)
 
