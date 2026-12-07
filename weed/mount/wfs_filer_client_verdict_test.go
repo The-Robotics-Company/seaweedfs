@@ -6,11 +6,15 @@ import (
 	"fmt"
 	"net"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -191,5 +195,60 @@ func TestWithFilerClientKeepsTheLiveFilersNotFound(t *testing.T) {
 		if i := atomic.LoadInt32(&wfs.option.filerIndex); i != 1 {
 			t.Fatalf("start at %d: filerIndex = %d, want the live filer 1", startAt, i)
 		}
+	}
+}
+
+// fullClusterFiler answers every assign the way a filer does while every
+// volume is full: the master's refusal, as text.
+type fullClusterFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	assigns *atomic.Int32
+}
+
+func (f *fullClusterFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+	f.assigns.Add(1)
+	return &filer_pb.AssignVolumeResponse{
+		Error: "assign volume: rpc error: code = ResourceExhausted desc = no writable volumes for " + growOption + ", volume growth in progress",
+	}, nil
+}
+
+// Every filer asks the same master, so a full cluster's answer from one filer
+// is final: the chunk fails with ENOSPC after one assign, instead of asking
+// every filer on every retry, each after the assign's whole deadline.
+func TestUploadFailsOnTheFirstFullClusterAnswer(t *testing.T) {
+	var assigns atomic.Int32
+	var filers []pb.ServerAddress
+	for i := range 4 {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = listener.Close() })
+		server := pb.NewGrpcServer()
+		filer_pb.RegisterSeaweedFilerServer(server, &fullClusterFiler{assigns: &assigns})
+		go server.Serve(listener)
+		t.Cleanup(server.Stop)
+		filers = append(filers, pb.NewServerAddressWithGrpcPort(fmt.Sprintf("127.0.0.1:%d", i+1), listener.Addr().(*net.TCPAddr).Port))
+	}
+	wfs := &WFS{option: &Option{
+		FilerAddresses: filers,
+		GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}}
+	uploader, err := operation.NewUploader()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	_, _, err, _ = uploader.UploadWithRetry(wfs, &filer_pb.AssignVolumeRequest{Count: 1, Path: "/dir/f"},
+		&operation.UploadOption{Filename: "f"}, util.NewBytesReader([]byte("hello")))
+	if n := assigns.Load(); n != 1 {
+		t.Fatalf("assigns = %d, want 1: a full cluster is the answer of every filer", n)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("upload took %v to fail, want no retry wait", elapsed)
+	}
+	if !errors.Is(err, filer_pb.ErrNoWritableVolume) || writeErrorToFuseStatus(err) != fuse.Status(syscall.ENOSPC) {
+		t.Fatalf("upload error = %v (status %v), want a full cluster's ENOSPC", err, writeErrorToFuseStatus(err))
 	}
 }

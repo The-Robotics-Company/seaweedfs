@@ -185,7 +185,7 @@ func isRetryableUploadError(err error) bool {
 // waits up to -storageFullWait from its first such failure, which it keeps
 // in chunkFullSince.
 func (wfs *WFS) waitForStorage(err error, now time.Time, chunkFullSince *time.Time) bool {
-	if wfs.option.StorageFullWait <= 0 || filer_pb.IsFilerVerdict(err) || !isStorageFullError(err) {
+	if wfs.option.StorageFullWait <= 0 || !isStorageFullError(err) {
 		return false
 	}
 	if chunkFullSince.IsZero() {

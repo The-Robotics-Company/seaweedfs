@@ -84,6 +84,13 @@ func TestShouldReassignUpload(t *testing.T) {
 			})),
 			want: false,
 		},
+		{
+			name: "full cluster, path mentions transport",
+			err: fmt.Errorf("assign volume failure path:\"/transport/x\": %w", filer_pb.AssignVolumeResponseError(&filer_pb.AssignVolumeResponse{
+				Error: "assign volume: no free volumes left",
+			})),
+			want: false,
+		},
 	}
 
 	for _, tc := range testCases {

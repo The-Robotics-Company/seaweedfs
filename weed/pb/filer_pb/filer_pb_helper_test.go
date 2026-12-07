@@ -14,12 +14,23 @@ func TestAssignVolumeResponseError(t *testing.T) {
 	}
 
 	// A filer that predates error_code: the text survives, no sentinel is implied.
-	err := AssignVolumeResponseError(&AssignVolumeResponse{Error: "assign volume: no free volumes"})
-	if err == nil || err.Error() != "assign volume: no free volumes" {
+	err := AssignVolumeResponseError(&AssignVolumeResponse{Error: "assign volume: master unreachable"})
+	if err == nil || err.Error() != "assign volume: master unreachable" {
 		t.Fatalf("uncoded response: err = %v, want the filer's text", err)
 	}
-	if errors.Is(err, ErrReadOnly) {
-		t.Fatal("uncoded response must not match ErrReadOnly")
+	if errors.Is(err, ErrReadOnly) || errors.Is(err, ErrNoWritableVolume) {
+		t.Fatal("uncoded response must not match a sentinel")
+	}
+
+	// A full cluster has no code either: its text names it.
+	err = AssignVolumeResponseError(&AssignVolumeResponse{Error: "assign volume: no free volumes"})
+	if !errors.Is(err, ErrNoWritableVolume) || err.Error() != "assign volume: no free volumes" {
+		t.Fatalf("full cluster response: err = %v, want ErrNoWritableVolume with the filer's text", err)
+	}
+	// A read-only path whose name reads as a full cluster is still read-only.
+	err = AssignVolumeResponseError(&AssignVolumeResponse{Error: "assign volume: read only: /no free volumes", ErrorCode: FilerError_READ_ONLY})
+	if errors.Is(err, ErrNoWritableVolume) {
+		t.Fatalf("READ_ONLY response %v must not match ErrNoWritableVolume", err)
 	}
 
 	msg := "assign volume: read only: /buckets/b (e.g. bucket over quota)"
