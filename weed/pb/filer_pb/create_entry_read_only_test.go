@@ -85,7 +85,9 @@ func TestIsFilerVerdict(t *testing.T) {
 		{"precondition failed", fmt.Errorf("CreateEntry /d/f: %w", ErrPreconditionFailed), true},
 		{"older filer read only", LegacyReadOnlyError("read only: /buckets/transport/ (e.g. bucket over quota)"), true},
 		{"coded assign refusal", AssignVolumeResponseError(&AssignVolumeResponse{Error: "assign volume: read only: /b/", ErrorCode: FilerError_READ_ONLY}), true},
-		{"uncoded assign failure", AssignVolumeResponseError(&AssignVolumeResponse{Error: "assign volume: no free volumes"}), false},
+		{"full cluster", AssignVolumeResponseError(&AssignVolumeResponse{Error: "assign volume: no free volumes"}), true},
+		{"full cluster growing a volume", AssignVolumeResponseError(&AssignVolumeResponse{Error: "assign volume: rpc error: code = ResourceExhausted desc = no writable volumes for {}, volume growth in progress"}), true},
+		{"uncoded assign failure", AssignVolumeResponseError(&AssignVolumeResponse{Error: "assign volume: rpc error: code = Unavailable desc = transport is closing"}), false},
 		{"transport failure", status.Error(codes.Unavailable, "transport is closing"), false},
 		{"plain error", errors.New("read only: not a sentinel"), false},
 	}

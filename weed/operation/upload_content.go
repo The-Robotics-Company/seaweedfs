@@ -206,9 +206,10 @@ func ShouldReassignUpload(err error) bool {
 	if err == nil {
 		return false
 	}
-	// Another assign gets the same verdict. The text below names the path, so
-	// a path with "transport" in it must not turn the verdict into a retry.
-	if errors.Is(err, filer_pb.ErrReadOnly) {
+	// Another assign gets the same verdict, a read-only path or a full
+	// cluster. The text below names the path, so a path with "transport" in
+	// it must not turn the verdict into a retry.
+	if filer_pb.IsFilerVerdict(err) {
 		return false
 	}
 	var se *uploadStatusError

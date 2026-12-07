@@ -62,16 +62,13 @@ func grpcErrorToFuseStatus(err error) fuse.Status {
 }
 
 // isStorageFullError reports whether a chunk upload failed because the cluster
-// has no writable volume left (disks full and volume growth failed). The
-// master's message reaches the mount as plain text inside
-// AssignVolumeResponse.Error, so match on text rather than a status code.
+// has no writable volume left (disks full and volume growth failed). Another
+// verdict, such as a read-only path, can name a path that reads the same.
 func isStorageFullError(err error) bool {
-	if err == nil {
-		return false
+	if errors.Is(err, filer_pb.ErrNoWritableVolume) {
+		return true
 	}
-	errStr := strings.ToLower(err.Error())
-	return strings.Contains(errStr, "no writable volumes") ||
-		strings.Contains(errStr, "no free volumes")
+	return err != nil && !filer_pb.IsFilerVerdict(err) && filer_pb.IsNoWritableVolumeMessage(err.Error())
 }
 
 // writeErrorToFuseStatus maps a dirty-page write/flush failure to the status

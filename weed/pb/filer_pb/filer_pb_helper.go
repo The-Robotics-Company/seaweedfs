@@ -269,6 +269,23 @@ var (
 	ErrPreconditionFailed  = errors.New("precondition failed")
 )
 
+// ErrNoWritableVolume matches (with errors.Is) an assign the filer answered
+// with the master's refusal for lack of space: every volume is full and none
+// can grow. The filer sends it as text with no error code, so
+// AssignVolumeResponseError recognizes it by the master's wording. Every
+// filer asks the same master, so it is a verdict: another filer or an
+// immediate retry only gets the same answer, each after the assign's whole
+// deadline.
+var ErrNoWritableVolume = errors.New("no writable volume")
+
+// IsNoWritableVolumeMessage matches, in any case, the master's two refusals
+// for lack of space: no free volume slot left, and a volume growth that
+// cannot finish.
+func IsNoWritableVolumeMessage(msg string) bool {
+	msg = strings.ToLower(msg)
+	return strings.Contains(msg, "no writable volumes") || strings.Contains(msg, "no free volumes")
+}
+
 // FilerErrorToSentinel maps a proto FilerError code to its sentinel error.
 // Returns nil for OK or unknown codes.
 func FilerErrorToSentinel(code FilerError) error {
@@ -294,16 +311,21 @@ func FilerErrorToSentinel(code FilerError) error {
 
 // AssignVolumeResponseError returns the failure resp reports, or nil. The error
 // keeps the filer's text and, when error_code is set, unwraps to its sentinel so
-// callers can match it with errors.Is.
+// callers can match it with errors.Is. Without a code, a full cluster unwraps
+// to ErrNoWritableVolume.
 func AssignVolumeResponseError(resp *AssignVolumeResponse) error {
 	if resp.Error == "" && resp.ErrorCode == FilerError_OK {
 		return nil
 	}
-	return &codedError{msg: resp.Error, sentinel: FilerErrorToSentinel(resp.ErrorCode)}
+	sentinel := FilerErrorToSentinel(resp.ErrorCode)
+	if resp.ErrorCode == FilerError_OK && IsNoWritableVolumeMessage(resp.Error) {
+		sentinel = ErrNoWritableVolume
+	}
+	return &codedError{msg: resp.Error, sentinel: sentinel}
 }
 
 // IsFilerVerdict reports whether err carries a sentinel that a filer response
-// code maps to (see FilerErrorToSentinel). The filer answered over a working
+// code maps to (see FilerErrorToSentinel), or ErrNoWritableVolume. The filer answered over a working
 // channel, so the failure is neither transient nor a broken connection,
 // whatever its message says. The message names a path, which can contain a
 // word such as "transport" that text-based classifiers take for a network
@@ -311,6 +333,9 @@ func AssignVolumeResponseError(resp *AssignVolumeResponse) error {
 func IsFilerVerdict(err error) bool {
 	if err == nil {
 		return false
+	}
+	if errors.Is(err, ErrNoWritableVolume) {
+		return true
 	}
 	for code := range FilerError_name {
 		if sentinel := FilerErrorToSentinel(FilerError(code)); sentinel != nil && errors.Is(err, sentinel) {
