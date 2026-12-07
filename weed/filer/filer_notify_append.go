@@ -169,8 +169,12 @@ func (f *Filer) assignAndUpload(ctx context.Context, targetFile string, data []b
 		return nil, nil, fmt.Errorf("AssignVolume error: %v", assignResult.Error)
 	}
 
-	// upload data
+	// upload data, synced to disk when the log's storage rule says fsync, as
+	// the filer does for a file written there
 	targetUrl := "http://" + assignResult.Url + "/" + assignResult.Fid
+	if _, rule := f.resolveMetadataLogAssignDiskType(targetFile); rule.GetFsync() {
+		targetUrl += "?fsync=true"
+	}
 	uploadOption := &operation.UploadOption{
 		UploadUrl:         targetUrl,
 		Filename:          "",
