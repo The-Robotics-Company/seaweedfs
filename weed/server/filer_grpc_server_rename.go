@@ -34,6 +34,18 @@ func (fs *FilerServer) acquireRenamePathLocks(intention string, oldPath, newPath
 	}
 }
 
+// checkRenameTarget refuses a rename whose target lies under a read-only
+// filer.conf rule, as CreateEntry refuses a create there: such a rule is how a
+// path over its quota is locked, and a rename into it would move data past the
+// lock. A rename out of a read-only path stays allowed, as a delete there does,
+// and so does the HTTP move (POST ?mv.from=), which checks only its target.
+func (fs *FilerServer) checkRenameTarget(target util.FullPath) error {
+	if rule := fs.filer.FilerConf.MatchStorageRule(string(target)); rule.ReadOnly {
+		return fmt.Errorf("%w: %s", ErrReadOnly, target)
+	}
+	return nil
+}
+
 func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.AtomicRenameEntryRequest) (*filer_pb.AtomicRenameEntryResponse, error) {
 
 	glog.V(1).Infof("AtomicRenameEntry %v", req)
@@ -46,6 +58,9 @@ func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 		if err := fs.checkForwardedWrite(ctx, entryRouteKey(oldPath)); err != nil {
 			return nil, err
 		}
+	}
+	if err := fs.checkRenameTarget(newParent.Child(req.NewName)); err != nil {
+		return nil, err
 	}
 	if err := fs.filer.CanRename(ctx, oldParent, newParent, req.OldName); err != nil {
 		if err == filer_pb.ErrNotFound && !req.IsMoved && !scopeKeepOnly(ctx) && fs.ownerKeepsOwnStore(entryRouteKey(oldPath)) {
@@ -118,6 +133,9 @@ func (fs *FilerServer) StreamRenameEntry(req *filer_pb.StreamRenameEntryRequest,
 		if err := fs.checkForwardedWrite(stream.Context(), entryRouteKey(oldPath)); err != nil {
 			return err
 		}
+	}
+	if err := fs.checkRenameTarget(newParent.Child(req.NewName)); err != nil {
+		return err
 	}
 	if err := fs.filer.CanRename(stream.Context(), oldParent, newParent, req.OldName); err != nil {
 		// Exclusive and conditional creates land on the write owner, so a
