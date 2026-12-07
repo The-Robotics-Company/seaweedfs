@@ -6214,8 +6214,11 @@ type Lock struct {
 	IsBackup       bool                   `protobuf:"varint,6,opt,name=is_backup,json=isBackup,proto3" json:"is_backup,omitempty"`
 	Seq            int64                  `protobuf:"varint,7,opt,name=seq,proto3" json:"seq,omitempty"`
 	PrevRenewToken string                 `protobuf:"bytes,8,opt,name=prev_renew_token,json=prevRenewToken,proto3" json:"prev_renew_token,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Time left on the lease when sent. The receiver sets its expiry from its
+	// own clock; expired_at_ns, on the sender's clock, is for older filers.
+	RemainingNs   *int64 `protobuf:"varint,9,opt,name=remaining_ns,json=remainingNs,proto3,oneof" json:"remaining_ns,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Lock) Reset() {
@@ -6302,6 +6305,13 @@ func (x *Lock) GetPrevRenewToken() string {
 		return x.PrevRenewToken
 	}
 	return ""
+}
+
+func (x *Lock) GetRemainingNs() int64 {
+	if x != nil && x.RemainingNs != nil {
+		return *x.RemainingNs
+	}
+	return 0
 }
 
 type TransferLocksRequest struct {
@@ -6394,8 +6404,10 @@ type ReplicateLockRequest struct {
 	IsUnlock       bool                   `protobuf:"varint,6,opt,name=is_unlock,json=isUnlock,proto3" json:"is_unlock,omitempty"`
 	Seq            int64                  `protobuf:"varint,7,opt,name=seq,proto3" json:"seq,omitempty"`
 	PrevRenewToken string                 `protobuf:"bytes,8,opt,name=prev_renew_token,json=prevRenewToken,proto3" json:"prev_renew_token,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// As Lock.remaining_ns.
+	RemainingNs   *int64 `protobuf:"varint,9,opt,name=remaining_ns,json=remainingNs,proto3,oneof" json:"remaining_ns,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ReplicateLockRequest) Reset() {
@@ -6482,6 +6494,13 @@ func (x *ReplicateLockRequest) GetPrevRenewToken() string {
 		return x.PrevRenewToken
 	}
 	return ""
+}
+
+func (x *ReplicateLockRequest) GetRemainingNs() int64 {
+	if x != nil && x.RemainingNs != nil {
+		return *x.RemainingNs
+	}
+	return 0
 }
 
 type ReplicateLockResponse struct {
@@ -8214,7 +8233,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x19\n" +
 	"\bis_moved\x18\x02 \x01(\bR\aisMoved\"-\n" +
 	"\x15FindLockOwnerResponse\x12\x14\n" +
-	"\x05owner\x18\x01 \x01(\tR\x05owner\"\xee\x01\n" +
+	"\x05owner\x18\x01 \x01(\tR\x05owner\"\xa7\x02\n" +
 	"\x04Lock\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1f\n" +
 	"\vrenew_token\x18\x02 \x01(\tR\n" +
@@ -8226,10 +8245,12 @@ const file_filer_proto_rawDesc = "" +
 	"generation\x12\x1b\n" +
 	"\tis_backup\x18\x06 \x01(\bR\bisBackup\x12\x10\n" +
 	"\x03seq\x18\a \x01(\x03R\x03seq\x12(\n" +
-	"\x10prev_renew_token\x18\b \x01(\tR\x0eprevRenewToken\"<\n" +
+	"\x10prev_renew_token\x18\b \x01(\tR\x0eprevRenewToken\x12&\n" +
+	"\fremaining_ns\x18\t \x01(\x03H\x00R\vremainingNs\x88\x01\x01B\x0f\n" +
+	"\r_remaining_ns\"<\n" +
 	"\x14TransferLocksRequest\x12$\n" +
 	"\x05locks\x18\x01 \x03(\v2\x0e.filer_pb.LockR\x05locks\"\x17\n" +
-	"\x15TransferLocksResponse\"\xfe\x01\n" +
+	"\x15TransferLocksResponse\"\xb7\x02\n" +
 	"\x14ReplicateLockRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1f\n" +
 	"\vrenew_token\x18\x02 \x01(\tR\n" +
@@ -8241,7 +8262,9 @@ const file_filer_proto_rawDesc = "" +
 	"generation\x12\x1b\n" +
 	"\tis_unlock\x18\x06 \x01(\bR\bisUnlock\x12\x10\n" +
 	"\x03seq\x18\a \x01(\x03R\x03seq\x12(\n" +
-	"\x10prev_renew_token\x18\b \x01(\tR\x0eprevRenewToken\"\x17\n" +
+	"\x10prev_renew_token\x18\b \x01(\tR\x0eprevRenewToken\x12&\n" +
+	"\fremaining_ns\x18\t \x01(\x03H\x00R\vremainingNs\x88\x01\x01B\x0f\n" +
+	"\r_remaining_ns\"\x17\n" +
 	"\x15ReplicateLockResponse\"\xe6\x02\n" +
 	"\x18StreamMutateEntryRequest\x12\x1d\n" +
 	"\n" +
@@ -8665,6 +8688,8 @@ func file_filer_proto_init() {
 	}
 	file_filer_proto_msgTypes[6].OneofWrappers = []any{}
 	file_filer_proto_msgTypes[19].OneofWrappers = []any{}
+	file_filer_proto_msgTypes[81].OneofWrappers = []any{}
+	file_filer_proto_msgTypes[84].OneofWrappers = []any{}
 	file_filer_proto_msgTypes[86].OneofWrappers = []any{
 		(*StreamMutateEntryRequest_CreateRequest)(nil),
 		(*StreamMutateEntryRequest_UpdateRequest)(nil),
