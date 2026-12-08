@@ -1032,6 +1032,29 @@ func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	})
 }
 
+// refuseGrowthInReadOnly refuses an update that grows a file under a
+// read-only filer.conf rule, as CreateEntry refuses a create there: such a rule
+// is how a path over its quota is locked, and a truncate up (a setattr of a
+// larger size) would grow it past the lock without writing a byte. Updates
+// that keep or shrink the size (mtime, mode, a truncate down) stay allowed, as
+// a delete there does.
+func (fs *FilerServer) refuseGrowthInReadOnly(fullpath string, existing *filer.Entry, next *filer_pb.Entry) error {
+	if existing.IsDirectory() || next == nil {
+		return nil
+	}
+	if !fs.filer.FilerConf.MatchStorageRule(fullpath).ReadOnly {
+		return nil
+	}
+	size := filer.FileSize(next)
+	if n := uint64(len(next.Content)); n > size {
+		size = n
+	}
+	if size > existing.Size() {
+		return fmt.Errorf("%w: %s", ErrReadOnly, fullpath)
+	}
+	return nil
+}
+
 func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntryRequest, fullpath string,
 	prepareChunks func(context.Context, string, *filer.Entry, *filer_pb.Entry) (chunks, garbage []*filer_pb.FileChunk, err error),
 ) (*filer_pb.UpdateEntryResponse, error) {
@@ -1077,6 +1100,9 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 		}
 		if observed != nil && !clauseSatisfied(observed, entry) {
 			refusal = status.Errorf(codes.FailedPrecondition, "entry changed during update: %s", fullpath)
+		}
+		if refusal == nil && !req.IsFromOtherCluster {
+			refusal = fs.refuseGrowthInReadOnly(fullpath, entry, req.Entry)
 		}
 		if refusal == nil && !req.IsFromOtherCluster {
 			if refusal, err = fs.refuseSecondHardLink(ctx, fullpath, entry, req.Entry); err != nil {
