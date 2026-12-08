@@ -327,7 +327,14 @@ func (fs *FilerServer) authenticateFilerJwt(r *http.Request, isWrite bool) (*sec
 		return nil, false
 	}
 
-	token, err := security.DecodeJwt(signingKey, tokenStr, &security.SeaweedFilerClaims{}, previousSigningKey)
+	// Allow the same clock skew as the filer's gRPC tokens: read tokens live
+	// only expires_after_seconds (10 s by default), so a filer whose clock runs
+	// that far ahead of a mount minting them would refuse every chunk read.
+	var leeway time.Duration
+	if settings := fs.grpcScopeSettings.Load(); settings != nil {
+		leeway = settings.leeway
+	}
+	token, err := security.DecodeJwtWith(signingKey, previousSigningKey, tokenStr, &security.SeaweedFilerClaims{}, leeway)
 	if err != nil {
 		glog.V(1).Infof("jwt verification error from %s: %v", r.RemoteAddr, err)
 		return nil, false
