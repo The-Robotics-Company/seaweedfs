@@ -424,3 +424,48 @@ func TestFsVerifyIgnoresChunksPastAManifestSpan(t *testing.T) {
 		t.Fatalf("verified=%v hasMissing=%v, want the needle past the span ignored", verified, hasMissing)
 	}
 }
+
+type fsVerifySlowVolumeServer struct {
+	volume_server_pb.UnimplementedVolumeServerServer
+	inFlight, peak atomic.Int64
+}
+
+func (s *fsVerifySlowVolumeServer) VolumeNeedleStatus(_ context.Context, req *volume_server_pb.VolumeNeedleStatusRequest) (*volume_server_pb.VolumeNeedleStatusResponse, error) {
+	n := s.inFlight.Add(1)
+	defer s.inFlight.Add(-1)
+	for p := s.peak.Load(); n > p && !s.peak.CompareAndSwap(p, n); p = s.peak.Load() {
+	}
+	time.Sleep(20 * time.Millisecond)
+	return &volume_server_pb.VolumeNeedleStatusResponse{NeedleId: req.NeedleId}, nil
+}
+
+// -concurrency must keep that many needle checks in flight per volume server
+// across entries: one entry at a time left a slow server (a remote-tier volume,
+// a needle read from object storage) with one check in flight.
+func TestFsVerifyItemsUseConcurrency(t *testing.T) {
+	server := &fsVerifySlowVolumeServer{}
+	commandEnv, loc, cleanup := newFsVerifyTestCommandEnv(t, &fsVerifyTestFilerServer{}, server)
+	defer cleanup()
+	c := newFsVerifyTestCommand(t, commandEnv, &bytes.Buffer{}, loc)
+	concurrency := 4
+	c.concurrency = &concurrency
+	c.volumeServers = []pb.ServerAddress{loc}
+
+	items := make(chan interface{})
+	go func() {
+		defer close(items)
+		for i := range 16 {
+			items <- &ItemEntry{
+				chunks: []*filer_pb.FileChunk{{Fid: &filer_pb.FileId{VolumeId: 7, FileKey: uint64(i)}}},
+				path:   util.FullPath(fmt.Sprintf("/d/f%d", i)),
+			}
+		}
+	}()
+	files, errs, pruned := c.verifyItems(items)
+	if files != 16 || errs != 0 || pruned != 0 {
+		t.Errorf("verifyItems = (%d, %d, %d), want (16, 0, 0)", files, errs, pruned)
+	}
+	if p := server.peak.Load(); p != int64(concurrency) {
+		t.Errorf("peak needle checks in flight %d, want %d", p, concurrency)
+	}
+}
