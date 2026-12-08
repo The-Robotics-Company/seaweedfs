@@ -756,15 +756,14 @@ func RetriedFetchChunkData(ctx context.Context, buffer []byte, urlStrings []stri
 	// when it is minted, and a retry backoff can outlast it. Select the token
 	// per attempt so each volume request carries a current credential instead
 	// of an expired one, which the volume server rejects as non-retryable. The
-	// proxy credential is a filer token taken once.
+	// proxy credential, a filer token, is minted per attempt for the same
+	// reason: a filer stalled on a volume server outlasts a read token's
+	// seconds of life, and the retry it sends the caller on would carry an
+	// expired one, which the filer refuses as non-retryable.
 	proxy := len(urlStrings) > 0 && IsProxyChunkUrl(urlStrings[0])
-	var proxyJwt security.EncodedJwt
-	if proxy {
-		proxyJwt = security.EncodedJwt(JwtForFilerServer(false))
-	}
 	selectJwt := func() security.EncodedJwt {
 		if proxy {
-			return proxyJwt
+			return security.EncodedJwt(JwtForFilerServer(false))
 		}
 		if token, ok := security.VolumeReadToken(ctx, fileId); ok {
 			return security.EncodedJwt(token)
