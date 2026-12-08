@@ -188,6 +188,55 @@ func (c *commandFsVerify) resolveAndVerify(entryPath string, chunks []*filer_pb.
 	return verified, hasMissingNeedles
 }
 
+// verifyItems verifies the entries the traversal sends (*ItemEntry) until it
+// closes items, pruning those with missing needles when asked.
+func (c *commandFsVerify) verifyItems(items <-chan interface{}) (fileCount, errCount, prunedCount uint64) {
+	var wg, entriesWg sync.WaitGroup
+	itemErrCount := atomic.NewUint64(0)
+	verifiedCount, prunedTotal := atomic.NewUint64(0), atomic.NewUint64(0)
+	verify := func(i *ItemEntry) {
+		itemPath := string(i.path)
+		if verified, hasMissingNeedles := c.verifyEntry(itemPath, i.chunks, itemErrCount, &wg); verified {
+			if *c.verbose {
+				fmt.Fprintf(c.writer, "file: %s needles:%d verified\n", itemPath, len(i.chunks))
+			}
+			verifiedCount.Add(1)
+		} else if *c.pruneEntries && hasMissingNeedles {
+			pruned, pruneErr := c.pruneEntry(i.path, i.attr, i.rawChunks)
+			if pruneErr != nil {
+				fmt.Fprintf(c.writer, "prune %s failed: %v\n", itemPath, pruneErr)
+			} else if pruned {
+				prunedTotal.Add(1)
+			}
+		}
+	}
+	// verifyEntry waits for each chunk's replicas before the next chunk, so
+	// one entry at a time keeps at most a chunk's replicas in flight however
+	// large -concurrency is. Verify as many entries at once as the volume
+	// servers' slots can take, each server still capped by its waitChan.
+	var entrySlots chan struct{}
+	if *c.concurrency > 0 {
+		entrySlots = make(chan struct{}, *c.concurrency*max(len(c.volumeServers), 1))
+	}
+	for itemEntry := range items {
+		i := itemEntry.(*ItemEntry)
+		if entrySlots == nil {
+			verify(i)
+			continue
+		}
+		entrySlots <- struct{}{}
+		entriesWg.Add(1)
+		go func() {
+			defer entriesWg.Done()
+			defer func() { <-entrySlots }()
+			verify(i)
+		}()
+	}
+	entriesWg.Wait()
+	wg.Wait()
+	return verifiedCount.Load(), itemErrCount.Load(), prunedTotal.Load()
+}
+
 func (c *commandFsVerify) verifyProcessMetadata(path string, wg *sync.WaitGroup) (fileCount uint64, errCount uint64, prunedCount uint64, err error) {
 	processEventFn := func(resp *filer_pb.SubscribeMetadataResponse) error {
 		message := resp.EventNotification
@@ -517,27 +566,7 @@ func (c *commandFsVerify) verifyTraverseBfs(path string) (fileCount uint64, errC
 			return nil
 		},
 		func(outputChan chan interface{}) error {
-			var wg sync.WaitGroup
-			itemErrCount := atomic.NewUint64(0)
-			for itemEntry := range outputChan {
-				i := itemEntry.(*ItemEntry)
-				itemPath := string(i.path)
-				if verified, hasMissingNeedles := c.verifyEntry(itemPath, i.chunks, itemErrCount, &wg); verified {
-					if *c.verbose {
-						fmt.Fprintf(c.writer, "file: %s needles:%d verified\n", itemPath, len(i.chunks))
-					}
-					fileCount++
-				} else if *c.pruneEntries && hasMissingNeedles {
-					pruned, pruneErr := c.pruneEntry(i.path, i.attr, i.rawChunks)
-					if pruneErr != nil {
-						fmt.Fprintf(c.writer, "prune %s failed: %v\n", itemPath, pruneErr)
-					} else if pruned {
-						prunedCount++
-					}
-				}
-			}
-			wg.Wait()
-			errCount = itemErrCount.Load()
+			fileCount, errCount, prunedCount = c.verifyItems(outputChan)
 			return nil
 		})
 }
