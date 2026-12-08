@@ -1,7 +1,13 @@
 package http
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -69,6 +75,44 @@ func TestJwtForFilerServerWithoutKeys(t *testing.T) {
 	for _, isWrite := range []bool{false, true} {
 		if token := JwtForFilerServer(isWrite); token != "" {
 			t.Errorf("unconfigured signing key still produced %q", token)
+		}
+	}
+}
+
+// A filer proxying a read can stall past the read token's life (qual-tier: a
+// volume server cut from its bucket); the retry must carry a fresh filer token,
+// since the filer refuses an expired one as non-retryable.
+func TestRetriedProxyReadMintsAFreshFilerToken(t *testing.T) {
+	loadFilerJwtConfigOnce.Do(func() {})
+	key, expires := filerReadSigningKey, filerReadSigningKeyExpires
+	t.Cleanup(func() { filerReadSigningKey, filerReadSigningKeyExpires = key, expires })
+	filerReadSigningKey, filerReadSigningKeyExpires = security.SigningKey("read-key"), 1
+
+	payload := []byte("chunk contents")
+	var calls atomic.Int32
+	filer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := security.DecodeJwt(filerReadSigningKey, security.GetJwt(r), &security.SeaweedFilerClaims{}); err != nil {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if calls.Add(1) == 1 {
+			time.Sleep(2100 * time.Millisecond) // the stalled volume server, past the token's second
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.Write(payload)
+	}))
+	defer filer.Close()
+
+	for _, full := range []bool{true, false} {
+		calls.Store(0)
+		buffer := make([]byte, len(payload))
+		n, err := RetriedFetchChunkData(context.Background(), buffer, []string{ProxyChunkUrl(strings.TrimPrefix(filer.URL, "http://"), "3,abc")}, nil, false, full, 0, "3,abc", nil)
+		if err != nil {
+			t.Fatalf("full chunk %v: read after a stalled proxy: %v", full, err)
+		}
+		if string(buffer[:n]) != string(payload) {
+			t.Fatalf("full chunk %v: got %q, want %q", full, buffer[:n], payload)
 		}
 	}
 }
